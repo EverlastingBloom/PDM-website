@@ -2,6 +2,6 @@
 // Supabase → Project Settings → API: copy the Project URL and the *publishable* (anon) key.
 // NEVER put the "service_role" / secret key here.
 window.SITE = {
-  url: "https://YOUR-PROJECT.supabase.co",
-  key: "YOUR-PUBLISHABLE-KEY",
+  url: "https://rskhwidpckspdrwvkeoi.supabase.co/rest/v1/",
+  key: "sb_publishable_boGZzygP6opKH7XAbxe-NA_8gTli4ja",
 };
