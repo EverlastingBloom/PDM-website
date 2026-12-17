@@ -31,7 +31,7 @@ test("nobody else can cancel or view a student's booking, except the admin", asy
   assert.strictEqual(await t.code('S2', 'get_booking', { p_id: b.booking_id }), 'FORBIDDEN');
   assert.strictEqual(await t.code('ADMIN', 'get_booking', { p_id: b.booking_id }), 'OK');
   const c = await t.call('ADMIN', 'cancel_booking', { p_id: b.booking_id, p_reason: 'Event' });
-  assert.strictEqual(c.cancelled_by_name, 'Your Name');
+  assert.strictEqual(c.cancelled_by_name, 'Facility Administrator');
 });
 
 test('unknown and already cancelled', async () => {

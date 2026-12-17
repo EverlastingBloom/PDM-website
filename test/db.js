@@ -10,11 +10,22 @@ const SUPABASE_STUBS = `
 create role anon nologin;
 create role authenticated nologin;
 create schema auth;
-create table auth.users (id uuid primary key default gen_random_uuid(), email text, created_at timestamptz default now());
+create table auth.users (
+  instance_id uuid, id uuid primary key default gen_random_uuid(), aud text, role text, email text unique,
+  encrypted_password text, email_confirmed_at timestamptz, raw_app_meta_data jsonb, raw_user_meta_data jsonb,
+  created_at timestamptz default now(), updated_at timestamptz,
+  confirmation_token text, recovery_token text, email_change_token_new text, email_change text);
+create table auth.identities (
+  id uuid primary key, user_id uuid references auth.users, provider_id text, identity_data jsonb, provider text,
+  last_sign_in_at timestamptz, created_at timestamptz, updated_at timestamptz);
 create function auth.uid() returns uuid language sql stable as
   $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 grant usage on schema auth to anon, authenticated;
 grant execute on function auth.uid() to anon, authenticated;
+-- stand-ins for pgcrypto, which Supabase keeps in the "extensions" schema
+create schema extensions;
+create function extensions.gen_salt(text) returns text language sql as $$ select 'salt' $$;
+create function extensions.crypt(text, text) returns text language sql as $$ select md5($1 || $2) $$;
 `;
 
 // Tests control the clock: app_now() reads "test.now" when it is set.
@@ -24,7 +35,7 @@ create or replace function public.app_now() returns timestamptz language sql sta
 `;
 
 const USERS = {
-  ADMIN: ['your.email@binus.ac.id', 'A0001', 'Your Name', 'ADMIN'], // the invite at the bottom of schema.sql
+  ADMIN: ['admin@binus.ac.id', 'A0001', 'Facility Administrator', 'ADMIN'], // created by the ADMIN block of schema.sql
   MANAGER: ['manager@binus.ac.id', 'M0001', 'Hendra Gunawan', 'MANAGER'],
   S1: ['andi@binus.ac.id', '2702000001', 'Andi Pratama', 'STUDENT'],
   S2: ['siti@binus.ac.id', '2702000002', 'Siti Rahmawati', 'STUDENT'],
@@ -32,6 +43,13 @@ const USERS = {
   STAFF: ['dewi@binus.ac.id', 'S1001', 'Dewi Lestari', 'STAFF'],
   INACTIVE: ['yoga@binus.ac.id', '2702000099', 'Yoga Firmansyah', 'STUDENT'],
 };
+
+/** Sign up the way the site does: email plus NIM/NIP, name and role in the user metadata. */
+async function signUp(db, email, userId, name, role) {
+  const r = await db.query('insert into auth.users (email, raw_user_meta_data) values ($1, $2) returning id',
+    [email, JSON.stringify({ user_id: userId, name, role })]);
+  return r.rows[0].id;
+}
 
 let template = null;
 
@@ -42,11 +60,11 @@ async function makeTemplate() {
   await db.exec(SCHEMA);
   await db.exec(TEST_CLOCK);
   for (const [key, [email, id, name, role]] of Object.entries(USERS)) {
-    if (key !== 'ADMIN') {
-      await db.query('insert into invites (email, user_id, name, role) values ($1, $2, $3, $4)', [email, id, name, role]);
-    }
-    await db.query('insert into auth.users (email) values ($1)', [email]);
+    if (key === 'ADMIN') continue;
+    await signUp(db, email, id, name, role === 'MANAGER' ? 'STAFF' : role);
   }
+  // only an admin can give the manager role; done directly here
+  await db.query(`update profiles set role = 'MANAGER' where user_id = 'M0001'`);
   await db.query(`update profiles set status = 'INACTIVE' where user_id = '2702000099'`);
   return db;
 }
@@ -89,4 +107,4 @@ async function closeTemplate() {
   if (template) { await template.close(); template = null; }
 }
 
-module.exports = { freshDb, closeTemplate, USERS };
+module.exports = { freshDb, closeTemplate, signUp, USERS, SCHEMA, SUPABASE_STUBS };

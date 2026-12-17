@@ -1,24 +1,18 @@
 -- BINUS @Malang Sports Facility Booking System: the database.
 -- Run this ONCE in Supabase → SQL Editor → New query → paste → Run.
--- Before running, put YOUR email, staff ID and name on the line marked "ADMIN" at the very bottom.
+-- Before running, change the admin's email, password, staff ID and name in the block marked "ADMIN"
+-- at the very bottom (change them in the SQL Editor only, never commit a real password).
+-- Already ran an older version? Run reset.sql first (it deletes all booking data).
 --
 -- Every business rule lives here, inside the database. The web page (GitHub Pages) only calls the
 -- functions below; it cannot read or write the tables directly, so the rules cannot be bypassed.
+-- Anyone may look at the availability grid; booking needs an account, which anyone can create.
 
 -- =============================================================================================
 -- Tables
 -- =============================================================================================
 
--- Who may create an account (rule 4: only registered users; there is no open sign-up).
-create table public.invites (
-  email       text primary key check (email = lower(email) and email like '_%@_%'),
-  user_id     text not null unique check (user_id ~ '^[A-Za-z0-9]{3,20}$'),   -- NIM / NIP
-  name        text not null check (length(name) between 1 and 80),
-  role        text not null check (role in ('STUDENT','LECTURER','STAFF','MANAGER','ADMIN')),
-  created_at  timestamptz not null default now()
-);
-
--- Everyone with an account. Created automatically when an invited email signs up.
+-- Everyone with an account (rule 4: only registered users can book). Created automatically on sign-up.
 create table public.profiles (
   id          uuid primary key references auth.users on delete cascade,
   user_id     text not null unique,
@@ -91,7 +85,6 @@ insert into public.facilities (facility_id, name, sort_order) values
 
 -- Nobody reads or writes the tables directly: Row Level Security is on and there are no policies.
 -- The page goes through the functions below, which check who is asking.
-alter table public.invites            enable row level security;
 alter table public.profiles           enable row level security;
 alter table public.facilities         enable row level security;
 alter table public.operating_schedule enable row level security;
@@ -170,20 +163,24 @@ begin
   return p;
 end $$;
 
--- A new account: refused unless the email was invited.
+-- A new account: the sign-up form sends NIM/NIP, name and role (student, lecturer or staff).
+-- Nobody can sign themselves up as manager or admin; only an admin can give those roles.
 create function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare inv invites;
+declare
+  meta jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb);
+  v_id text := trim(coalesce(meta->>'user_id', ''));
+  v_name text := regexp_replace(trim(coalesce(meta->>'name', '')), '\s+', ' ', 'g');
+  v_role text := upper(coalesce(nullif(meta->>'role', ''), 'STUDENT'));
 begin
-  select * into inv from invites where email = lower(new.email);
-  if inv.email is null then
-    raise exception 'NOT_INVITED: % has not been invited', new.email;
-  end if;
-  if exists (select 1 from profiles where user_id = inv.user_id) then
-    raise exception 'ALREADY_REGISTERED: % already has an account', inv.user_id;
-  end if;
-  insert into profiles (id, user_id, email, name, role)
-  values (new.id, inv.user_id, lower(new.email), inv.name, inv.role);
+  -- accounts made without the form (e.g. Supabase dashboard → Add user) still get a profile
+  if v_id = '' then v_id := 'U' || upper(substr(replace(new.id::text, '-', ''), 1, 9)); end if;
+  if v_name = '' then v_name := split_part(coalesce(new.email, 'user'), '@', 1); end if;
+  if v_id !~ '^[A-Za-z0-9]{3,20}$' then raise exception 'INVALID_USER_ID: NIM / NIP must be 3-20 letters or digits'; end if;
+  if length(v_name) > 80 then raise exception 'INVALID_NAME: name is too long'; end if;
+  if v_role not in ('STUDENT', 'LECTURER', 'STAFF') then raise exception 'INVALID_ROLE: choose student, lecturer or staff'; end if;
+  if exists (select 1 from profiles where user_id = v_id) then raise exception 'USER_ID_TAKEN: % is already registered', v_id; end if;
+  insert into profiles (id, user_id, email, name, role) values (new.id, v_id, lower(coalesce(new.email, '')), v_name, v_role);
   return new;
 end $$;
 create trigger on_auth_user_created after insert on auth.users
@@ -450,32 +447,43 @@ end $$;
 -- Reading
 -- =============================================================================================
 
--- The signed-in person, plus the server's idea of "now" so the page never trusts the device clock.
-create function public.whoami() returns jsonb
+-- Today, the time and the opening hours, as the server sees them (WIB). Open to everyone.
+create function public.site_info() returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare p profiles := me(); s operating_schedule := sched();
+declare s operating_schedule := sched();
 begin
-  return jsonb_build_object('user_id', p.user_id, 'name', p.name, 'role', p.role, 'email', p.email,
-    'today', wib_today(), 'now', to_char(wib_now(), 'YYYY-MM-DD HH24:MI'), 'hour', extract(hour from wib_now())::int,
-    'horizon', horizon_days(), 'open_hour', s.open_hour, 'close_hour', s.close_hour);
+  return jsonb_build_object('today', wib_today(), 'now', to_char(wib_now(), 'YYYY-MM-DD HH24:MI'),
+    'hour', extract(hour from wib_now())::int, 'horizon', horizon_days(), 'open_hour', s.open_hour, 'close_hour', s.close_hour);
 end $$;
 
+-- The signed-in person, plus site_info(), so the page never trusts the device clock.
+create function public.whoami() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare p profiles := me();
+begin
+  return site_info() || jsonb_build_object('user_id', p.user_id, 'name', p.name, 'role', p.role, 'email', p.email);
+end $$;
+
+-- Open to everyone (the availability grid is public).
 create function public.list_facilities() returns jsonb
 language plpgsql security definer set search_path = public as $$
 begin
-  perform me();
+  if auth.uid() is not null then perform me(); end if;
   return coalesce((select jsonb_agg(to_jsonb(f) order by sort_order, facility_id) from facilities f), '[]');
 end $$;
 
 -- CheckAvailability (FR-03..FR-05, pseudocode §3). Always derived from confirmed bookings.
+-- Open to everyone; visitors who are not logged in see only free / booked, never names.
 create function public.availability(p_date date) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
-  a profiles := me();
+  a profiles;
   s operating_schedule := sched();
   today date := wib_today();
-  staff boolean := a.role in ('ADMIN', 'MANAGER');
+  staff boolean;
 begin
+  if auth.uid() is not null then a := me(); end if;
+  staff := coalesce(a.role in ('ADMIN', 'MANAGER'), false);
   if p_date is null then perform fail('DATE_INVALID', 'Enter a valid date'); end if;
   if not staff and (p_date < today or p_date > today + horizon_days()) then
     perform fail('DATE_INVALID', format('Choose a date from today up to %s days ahead', horizon_days()));
@@ -489,8 +497,8 @@ begin
       select jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
         'f', c.facility_id, 'h', c.h, 'state', c.state, 'reason', c.reason,
         'booked', c.booking_id is not null,
-        'yours', coalesce(c.uid = a.id, false),
-        'booking_id', case when c.uid = a.id or staff then c.booking_id end,
+        'yours', coalesce(a.id is not null and c.uid = a.id, false),
+        'booking_id', case when (a.id is not null and c.uid = a.id) or staff then c.booking_id end,
         'user_name', case when staff then c.user_name end)) order by c.sort_order, c.facility_id, c.h)
       from (
         select f.facility_id, f.sort_order, h, k.reason, b.booking_id, b.user_id as uid, p.name as user_name,
@@ -714,7 +722,7 @@ begin
 end $$;
 
 -- =============================================================================================
--- Users (rule 4). The admin invites; the person then creates their own password.
+-- Users (rule 4). People sign up themselves; the admin can change roles and deactivate accounts.
 -- =============================================================================================
 
 create function public.list_users(p_q text default null, p_role text default null, p_status text default null) returns jsonb
@@ -722,66 +730,63 @@ language plpgsql security definer set search_path = public as $$
 declare q text := nullif(trim(coalesce(p_q, '')), '');
 begin
   perform require_role(array['ADMIN']);
-  return coalesce((select jsonb_agg(x order by case x->>'role' when 'ADMIN' then 0 when 'MANAGER' then 1 else 2 end, x->>'name') from (
-    select jsonb_build_object('user_id', i.user_id, 'name', coalesce(p.name, i.name), 'role', coalesce(p.role, i.role),
-      'email', i.email, 'status', coalesce(p.status, 'INVITED')) as x
-    from invites i left join profiles p on p.user_id = i.user_id
-    where (q is null or i.user_id ilike '%' || q || '%' or coalesce(p.name, i.name) ilike '%' || q || '%' or i.email ilike '%' || q || '%')
-      and (nullif(p_role, '') is null or coalesce(p.role, i.role) = p_role)
-      and (nullif(p_status, '') is null or coalesce(p.status, 'INVITED') = p_status)) t), '[]');
+  return coalesce((select jsonb_agg(jsonb_build_object('user_id', p.user_id, 'name', p.name, 'role', p.role,
+      'email', p.email, 'status', p.status)
+      order by case p.role when 'ADMIN' then 0 when 'MANAGER' then 1 else 2 end, p.name)
+    from profiles p
+    where (q is null or p.user_id ilike '%' || q || '%' or p.name ilike '%' || q || '%' or p.email ilike '%' || q || '%')
+      and (nullif(p_role, '') is null or p.role = p_role)
+      and (nullif(p_status, '') is null or p.status = p_status)), '[]');
 end $$;
 
 create function public.get_user(p_user_id text) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare i invites; p profiles;
+declare p profiles;
 begin
   perform require_role(array['ADMIN']);
-  select * into i from invites where user_id = p_user_id;
-  if i.email is null then perform fail('NOT_FOUND', 'User not found'); end if;
   select * into p from profiles where user_id = p_user_id;
-  return jsonb_build_object('user_id', i.user_id, 'name', coalesce(p.name, i.name), 'role', coalesce(p.role, i.role),
-    'email', i.email, 'status', coalesce(p.status, 'INVITED'), 'invited_at', wib_stamp(i.created_at),
+  if p.id is null then perform fail('NOT_FOUND', 'User not found'); end if;
+  return jsonb_build_object('user_id', p.user_id, 'name', p.name, 'role', p.role, 'email', p.email, 'status', p.status,
     'registered_at', wib_stamp(p.created_at),
     'recent', coalesce((select jsonb_agg(booking_json(b.booking_id) order by b.booking_date desc, b.start_hour desc)
                         from (select * from bookings where user_id = p.id
                               order by booking_date desc, start_hour desc limit 20) b), '[]'));
 end $$;
 
-create function public.invite_user(p_email text, p_user_id text, p_name text, p_role text) returns void
+-- There must always be at least one active admin, or nobody could manage the site.
+create function public._assert_other_admin(p_except uuid) returns void
 language plpgsql security definer set search_path = public as $$
-declare e text := lower(trim(coalesce(p_email, ''))); id text := trim(coalesce(p_user_id, '')); n text;
 begin
-  perform require_role(array['ADMIN']);
-  if e !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then perform fail('INVALID', 'Enter a valid email address'); end if;
-  if id !~ '^[A-Za-z0-9]{3,20}$' then perform fail('INVALID', 'User ID must be 3–20 letters or digits (NIM / NIP)'); end if;
-  n := clean_name(p_name, 80);
-  if p_role not in ('STUDENT', 'LECTURER', 'STAFF', 'MANAGER', 'ADMIN') then perform fail('INVALID', 'Choose a role'); end if;
-  if exists (select 1 from invites where email = e) then perform fail('DUPLICATE', format('%s is already invited', e)); end if;
-  if exists (select 1 from invites where user_id = id) then perform fail('DUPLICATE', format('User ID %s already exists', id)); end if;
-  insert into invites (email, user_id, name, role) values (e, id, n, p_role);
+  if not exists (select 1 from profiles where role = 'ADMIN' and status = 'ACTIVE' and id <> p_except) then
+    perform fail('LAST_ADMIN', 'There must be at least one active administrator. Make someone else admin first');
+  end if;
 end $$;
 
--- Only for invitations that have not been used yet.
-create function public.cancel_invite(p_user_id text) returns void
+-- Change anyone's role, including your own (admin → user, user → admin).
+-- Existing bookings are kept; only students, lecturers and staff can make new ones.
+create function public.set_user_role(p_user_id text, p_role text) returns void
 language plpgsql security definer set search_path = public as $$
+declare p profiles;
 begin
   perform require_role(array['ADMIN']);
-  if exists (select 1 from profiles where user_id = p_user_id) then
-    perform fail('INVALID', 'This person already has an account. Deactivate it instead');
-  end if;
-  delete from invites where user_id = p_user_id;
-  if not found then perform fail('NOT_FOUND', 'User not found'); end if;
+  if p_role not in ('STUDENT', 'LECTURER', 'STAFF', 'MANAGER', 'ADMIN') then perform fail('INVALID', 'Choose a role'); end if;
+  select * into p from profiles where user_id = p_user_id for update;
+  if p.id is null then perform fail('NOT_FOUND', 'User not found'); end if;
+  if p.role = 'ADMIN' and p_role <> 'ADMIN' then perform _assert_other_admin(p.id); end if;
+  update profiles set role = p_role where id = p.id;
 end $$;
 
 -- Inactive accounts can still sign in to Supabase but every function refuses them.
 create function public.set_user_status(p_user_id text, p_status text) returns void
 language plpgsql security definer set search_path = public as $$
-declare a profiles := require_role(array['ADMIN']);
+declare a profiles := require_role(array['ADMIN']); p profiles;
 begin
   if p_status not in ('ACTIVE', 'INACTIVE') then perform fail('INVALID', 'Unknown status'); end if;
   if p_user_id = a.user_id and p_status = 'INACTIVE' then perform fail('INVALID', 'You cannot deactivate your own account'); end if;
-  update profiles set status = p_status where user_id = p_user_id;
-  if not found then perform fail('NOT_FOUND', 'This person has not created an account yet'); end if;
+  select * into p from profiles where user_id = p_user_id for update;
+  if p.id is null then perform fail('NOT_FOUND', 'User not found'); end if;
+  if p.role = 'ADMIN' and p_status = 'INACTIVE' then perform _assert_other_admin(p.id); end if;
+  update profiles set status = p_status where id = p.id;
 end $$;
 
 -- =============================================================================================
@@ -878,12 +883,13 @@ begin
 end $$;
 
 -- =============================================================================================
--- Who may call what: signed-in users only, and only these functions.
+-- Who may call what. Visitors: the availability grid only. Signed-in users: these functions only.
 -- =============================================================================================
 
 revoke all on all functions in schema public from public, anon, authenticated;
+grant execute on function public.site_info(), public.list_facilities(), public.availability(date) to anon, authenticated;
 grant execute on function
-  public.whoami(), public.list_facilities(), public.availability(date),
+  public.whoami(),
   public.check_slot(text, date, int, text), public.book_slot(text, date, int, text),
   public.cancel_booking(text, text), public.my_bookings(text), public.get_booking(text),
   public.cancel_bookings(text[], text), public.move_booking(text, text, text, date, int),
@@ -891,13 +897,36 @@ grant execute on function
   public.facility_upcoming(text), public.add_facility(text, text), public.rename_facility(text, text),
   public.set_facility_status(text, text),
   public.list_blocks(), public.set_hours(int, int), public.add_block(date, text, int, text), public.remove_block(bigint),
-  public.list_users(text, text, text), public.get_user(text), public.invite_user(text, text, text, text),
-  public.cancel_invite(text), public.set_user_status(text, text),
+  public.list_users(text, text, text), public.get_user(text), public.set_user_role(text, text), public.set_user_status(text, text),
   public.daily_report(date), public.monthly_report(text)
 to authenticated;
 
 -- =============================================================================================
--- ADMIN: put YOUR email, staff ID (NIP) and name here before running. Then sign up on the site
--- with this email ("First time here? Create your password").
+-- ADMIN: the first administrator, written straight into the database (no sign-up needed).
+-- Change the four values below in the SQL Editor before running. Log in with this email and
+-- password, then change the password on the site (click your name → Change password).
 -- =============================================================================================
-insert into public.invites (email, user_id, name, role) values ('your.email@binus.ac.id', 'A0001', 'Your Name', 'ADMIN');
+-- ADMIN-BEGIN
+do $$
+declare
+  v_email    text := 'admin@binus.ac.id';
+  v_password text := 'change-this-password';
+  v_user_id  text := 'A0001';
+  v_name     text := 'Facility Administrator';
+  v_id       uuid := gen_random_uuid();
+begin
+  insert into auth.users (instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+                          raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+                          confirmation_token, recovery_token, email_change_token_new, email_change)
+  values ('00000000-0000-0000-0000-000000000000', v_id, 'authenticated', 'authenticated', lower(v_email),
+          extensions.crypt(v_password, extensions.gen_salt('bf')), now(),
+          '{"provider": "email", "providers": ["email"]}',
+          jsonb_build_object('user_id', v_user_id, 'name', v_name, 'role', 'STAFF'),
+          now(), now(), '', '', '', '');
+  insert into auth.identities (id, user_id, provider_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+  values (gen_random_uuid(), v_id, v_id::text,
+          jsonb_build_object('sub', v_id::text, 'email', lower(v_email), 'email_verified', true),
+          'email', now(), now(), now());
+  update public.profiles set role = 'ADMIN' where id = v_id;
+end $$;
+-- ADMIN-END

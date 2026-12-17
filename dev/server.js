@@ -29,7 +29,7 @@ const STUBS = `
 create role anon nologin;
 create role authenticated nologin;
 create schema auth;
-create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, created_at timestamptz default now());
+create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, raw_user_meta_data jsonb, created_at timestamptz default now());
 create function auth.uid() returns uuid language sql stable as
   $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 grant usage on schema auth to anon, authenticated;
@@ -87,14 +87,14 @@ async function setup() {
   const { PGlite } = await import('@electric-sql/pglite');
   db = new PGlite();
   await db.exec(STUBS);
-  await db.exec(SCHEMA.replace(/^insert into public\.invites .*ADMIN'\);\s*$/m, ''));
+  // the ADMIN block writes into Supabase's own login tables; the demo makes its accounts below instead
+  await db.exec(SCHEMA.replace(/-- ADMIN-BEGIN[\s\S]*-- ADMIN-END/, ''));
   for (const [email, id, name, role, pw] of DEMO) {
-    await db.query('insert into invites (email, user_id, name, role) values ($1, $2, $3, $4)', [email, id, name, role]);
-    await db.query('insert into auth.users (email) values ($1)', [email]);
+    const meta = { user_id: id, name, role: ['ADMIN', 'MANAGER'].includes(role) ? 'STAFF' : role };
+    await db.query('insert into auth.users (email, raw_user_meta_data) values ($1, $2)', [email, JSON.stringify(meta)]);
+    await db.query('update profiles set role = $2 where user_id = $1', [id, role]);
     passwords.set(email, hash(pw));
   }
-  // one invited person without an account yet, to try "Create your password"
-  await db.query(`insert into invites (email, user_id, name, role) values ('new.student@binus.ac.id', '2702000123', 'Nadia Putri', 'STUDENT')`);
   await seedBookings();
 }
 
@@ -163,7 +163,7 @@ async function auth(req, res, url) {
     if (passwords.has(email)) return bad(422, 'User already registered', 'user_already_exists');
     if (String(body.password || '').length < 6) return bad(422, 'Password should be at least 6 characters', 'weak_password');
     try {
-      await db.query('insert into auth.users (email) values ($1)', [email]);
+      await db.query('insert into auth.users (email, raw_user_meta_data) values ($1, $2)', [email, JSON.stringify(body.data || {})]);
     } catch {
       return bad(500, 'Database error saving new user', 'unexpected_failure');
     }
@@ -240,6 +240,5 @@ setup().then(() => {
     console.log(`Local demo (no Supabase needed): http://localhost:${PORT}`);
     console.log('Demo logins (local only):');
     for (const [email, , , role, pw] of DEMO) console.log(`  ${role.padEnd(8)} ${email.padEnd(22)} ${pw}`);
-    console.log('  invited, no account yet: new.student@binus.ac.id (try "Create your password")');
   });
 });

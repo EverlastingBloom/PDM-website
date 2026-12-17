@@ -21,7 +21,8 @@
   const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
-  let me = null;          // whoami(): profile + server time (WIB)
+  let me = null;          // whoami(): the signed-in profile (null for visitors)
+  let site = null;        // site_info(): today, hours, horizon as the server sees them (WIB)
   let flash = null;       // one-shot message for the next page
   let timer = null;       // availability auto-refresh
   let recovering = false; // arrived from a password-reset email
@@ -90,21 +91,23 @@
 
   async function loadMe() {
     const { data } = await sb.auth.getSession();
-    if (!data.session) { me = null; return; }
-    try {
-      me = await rpc('whoami');
-    } catch (e) {
-      me = null;
-      if (e.code === 'FORBIDDEN') await signOut('This account has no profile. Contact the administrator.');
-      else if (e.code !== 'INACTIVE') throw e;
+    me = null;
+    if (data.session) {
+      try {
+        me = await rpc('whoami');
+      } catch (e) {
+        if (e.code === 'FORBIDDEN') await signOut('This account has no profile. Contact the administrator.');
+        else if (e.code !== 'INACTIVE') throw e;
+      }
     }
+    site = me || await rpc('site_info');
   }
 
   async function signOut(message) {
     me = null;
     try { await sb.auth.signOut(); } catch { /* already signed out */ }
     if (message) flash = { err: true, text: message };
-    go('/login');
+    go(message ? '/login' : '/availability');
   }
 
   // ===========================================================================================
@@ -126,6 +129,10 @@
     if (location.hash === target) route(); else location.hash = target;
   }
   const homeFor = (role) => (role === 'ADMIN' ? '/admin' : role === 'MANAGER' ? '/reports/daily' : '/availability');
+  const PUBLIC = ['/availability', '/login', '/signup', '/forgot'];
+  const AUTH_PAGES = ['/login', '/signup', '/forgot'];
+  /** Where to go after logging in: only a path inside this site. */
+  const safeNext = (n) => (typeof n === 'string' && /^\/[a-z]/.test(n) && !AUTH_PAGES.includes(n.split('?')[0]) ? n : null);
 
   const ADMIN = ['ADMIN'];
   const BOOKERS = ['ADMIN', ...HOLDERS];
@@ -143,10 +150,10 @@
     [/^\/admin\/facility\/([A-Z]+)$/, pageFacility, ADMIN],
     [/^\/admin\/schedule$/, pageSchedule, ADMIN],
     [/^\/admin\/users$/, pageUsers, ADMIN],
-    [/^\/admin\/users\/new$/, pageInvite, ADMIN],
     [/^\/admin\/user\/([A-Za-z0-9]+)$/, pageUser, ADMIN],
     [/^\/reports\/daily$/, pageDaily, REPORTERS],
     [/^\/reports\/monthly$/, pageMonthly, REPORTERS],
+    [/^\/account$/, pageAccount, null],
   ];
 
   let seq = 0;
@@ -158,15 +165,22 @@
 
     if (recovering) return show(pageRecover());
     if (!me) {
-      renderChrome();
-      if (path === '/signup') return show(pageSignup());
+      if (path === '/' || path === '') { location.replace('#/availability'); return; }
+      if (!PUBLIC.includes(path)) {
+        flash = { text: 'Log in or create an account to continue.' };
+        location.replace(`#/login${qs({ next: location.hash.slice(1) })}`);
+        return;
+      }
+      renderChrome(path);
+      if (path === '/login') return show(pageLogin(q));
+      if (path === '/signup') return show(pageSignup(q));
       if (path === '/forgot') return show(pageForgot());
-      if (path !== '/login') { location.replace('#/login'); return; }
-      return show(pageLogin());
+    } else if (path === '/' || AUTH_PAGES.includes(path)) {
+      location.replace(`#${safeNext(q.get('next')) || homeFor(me.role)}`);
+      return;
     }
-    if (path === '/' || path === '/login' || path === '/signup' || path === '/forgot') { location.replace(`#${homeFor(me.role)}`); return; }
 
-    renderChrome(path);
+    if (me) renderChrome(path);
     const r = routes.map(([re, fn, roles]) => ({ m: path.match(re), fn, roles })).find((x) => x.m);
     if (!r) return show({ title: 'Not found', body: html`<div class="head"><h1>Not found</h1></div><p>That page does not exist. <a href="#/">Back to start</a></p>` });
     if (r.roles && !r.roles.includes(me.role)) {
@@ -194,7 +208,11 @@
   }
 
   function renderChrome(path) {
-    if (!me) { navEl.innerHTML = ''; whoEl.innerHTML = ''; return; }
+    if (!me) {
+      navEl.innerHTML = fmt(html`<a href="#/availability"${new Raw(path === '/availability' ? ' aria-current="page"' : '')}>Availability</a>`);
+      whoEl.innerHTML = fmt(html`<a href="#/login">Log in</a><span class="sep">·</span><a href="#/signup">Create account</a>`);
+      return;
+    }
     const links = me.role === 'ADMIN'
       ? [['/admin', 'Overview'], ['/availability', 'Availability'], ['/admin/bookings', 'Bookings'], ['/admin/facilities', 'Facilities'],
         ['/admin/schedule', 'Schedule'], ['/admin/users', 'Users'], ['/reports/daily', 'Reports']]
@@ -207,7 +225,7 @@
           : path === href || path.startsWith(href + '/') || (href === '/admin/bookings' && path.startsWith('/admin/booking/'))
             || (href === '/admin/facilities' && path.startsWith('/admin/facility/')) || (href === '/admin/users' && path.startsWith('/admin/user/'));
     navEl.innerHTML = fmt(links.map(([href, label]) => html`<a href="#${href}"${new Raw(active(href) ? ' aria-current="page"' : '')}>${label}</a>`));
-    whoEl.innerHTML = fmt(html`<span>${me.name}</span><span class="sep">·</span><span class="muted">${ROLE[me.role]}</span><span class="sep">·</span>
+    whoEl.innerHTML = fmt(html`<a href="#/account" class="me" title="Account and password">${me.name}</a><span class="sep">·</span><span class="muted">${ROLE[me.role]}</span><span class="sep">·</span>
       <button class="linkbtn" type="button" id="logout">Log out</button>`);
     document.getElementById('logout').onclick = () => signOut();
   }
@@ -272,7 +290,7 @@
   const intOrNull = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
   const options = (list, selected, valueOf, labelOf, extra) =>
     list.map((x) => html`<option value="${valueOf(x)}"${new Raw(String(valueOf(x)) === String(selected) ? ' selected' : '')}${new Raw(extra ? extra(x) : '')}>${labelOf(x)}</option>`);
-  const hourOptions = (selected) => options(range(me.open_hour, me.close_hour), selected, (h) => h, slotLabel);
+  const hourOptions = (selected) => options(range(site.open_hour, site.close_hour), selected, (h) => h, slotLabel);
   function range(a, b) { const out = []; for (let i = a; i < b; i++) out.push(i); return out; }
 
   // ===========================================================================================
@@ -280,7 +298,8 @@
   // ===========================================================================================
   const siteUrl = () => location.origin + location.pathname;
 
-  function pageLogin() {
+  function pageLogin(q) {
+    const next = safeNext(q && q.get('next'));
     return {
       title: 'Log in',
       body: html`<div class="login">
@@ -293,8 +312,8 @@
           <input id="password" name="password" type="password" autocomplete="current-password" required>
           <button class="btn" type="submit">Log in</button>
         </form>
-        <p class="alt"><a href="#/signup">First time here? Create your password</a><a href="#/forgot">Forgot password?</a></p>
-        <p class="hint">Only people invited by the facility administrator can use this site.</p>
+        <p class="alt"><a href="#/signup${qs({ next })}">No account yet? Create one</a><a href="#/forgot">Forgot password?</a></p>
+        <p class="hint">You can look at the schedule without an account. Booking needs one.</p>
       </div>`,
       mount(root) {
         onSubmit(root, '#f', async ({ email, password }) => {
@@ -306,48 +325,62 @@
             throw new Error('Invalid email or password');
           }
           await loadMe();
-          if (me) go(homeFor(me.role));
+          if (me) go(next || homeFor(me.role));
         });
       },
     };
   }
 
-  function pageSignup() {
+  function pageSignup(q) {
+    const next = safeNext(q && q.get('next'));
     return {
-      title: 'Create your password',
+      title: 'Create account',
       body: html`<div class="login">
-        <h1>Create your password</h1>
-        <p class="sub">Use the email the administrator invited.</p>
+        <h1>Create account</h1>
+        <p class="sub">For BINUS students, lecturers and staff.</p>
         <form id="f" class="stack" novalidate>
           <label for="email">Email</label>
-          <input id="email" name="email" type="email" autocomplete="username" required autofocus>
-          <label for="password">New password <span class="muted">(at least 8 characters)</span></label>
+          <input id="email" name="email" type="email" autocomplete="email" required autofocus>
+          <label for="user_id">NIM / NIP</label>
+          <input id="user_id" name="user_id" required pattern="[A-Za-z0-9]{3,20}" maxlength="20" autocapitalize="characters" spellcheck="false">
+          <label for="name">Full name</label>
+          <input id="name" name="name" autocomplete="name" required maxlength="80">
+          <label for="role">I am a</label>
+          <select id="role" name="role">${options(HOLDERS, 'STUDENT', (r) => r, (r) => ROLE[r])}</select>
+          <label for="password">Password <span class="muted">(at least 8 characters)</span></label>
           <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
           <label for="password2">Repeat password</label>
           <input id="password2" name="password2" type="password" autocomplete="new-password" minlength="8" required>
           <button class="btn" type="submit">Create account</button>
         </form>
-        <p class="alt"><a href="#/login">Back to log in</a></p>
+        <p class="alt"><a href="#/login${qs({ next })}">Already have an account? Log in</a></p>
       </div>`,
       mount(root) {
-        onSubmit(root, '#f', async ({ email, password, password2 }, form) => {
-          if (!email.trim()) throw new Error('Enter your email');
+        onSubmit(root, '#f', async ({ email, user_id: userId, name, role, password, password2 }, form) => {
+          email = email.trim();
+          userId = userId.trim();
+          name = name.trim().replace(/\s+/g, ' ');
+          if (!email) throw new Error('Enter your email');
+          if (!/^[A-Za-z0-9]{3,20}$/.test(userId)) throw new Error('NIM / NIP must be 3–20 letters or digits, no spaces');
+          if (!name) throw new Error('Enter your full name');
           if (password.length < 8) throw new Error('Password must be at least 8 characters');
           if (password !== password2) throw new Error('The two passwords are not the same');
-          const { data, error } = await sb.auth.signUp({ email: email.trim(), password, options: { emailRedirectTo: siteUrl() } });
+          const { data, error } = await sb.auth.signUp({ email, password,
+            options: { emailRedirectTo: siteUrl(), data: { user_id: userId, name, role } } });
           if (error) {
             if (/saving new user|database error/i.test(error.message)) {
-              throw new Error('This email has not been invited, or already has an account. Ask the facility administrator.');
+              throw new Error(`NIM / NIP ${userId} is already registered, or some details are not valid. If it is yours, log in instead.`);
             }
             if (/registered|exists/i.test(error.message)) throw new Error('This email already has an account. Log in instead.');
+            if (/rate|too many/i.test(error.message)) throw new Error('Too many sign-ups right now. Wait a few minutes and try again.');
             throw new Error(error.message);
           }
           if (data.session) {
             await loadMe();
-            if (me) go(homeFor(me.role));
+            if (me) { flash = { text: `Welcome, ${me.name}. Your account is ready.` }; go(next || homeFor(me.role)); }
             return;
           }
-          form.outerHTML = fmt(html`<p class="msg" role="status">Check your inbox: open the link we sent to ${email.trim()} to confirm, then log in.</p>`);
+          form.outerHTML = fmt(html`<p class="msg" role="status">Check your inbox: open the link we sent to ${email} to confirm, then log in.</p>`);
         });
       },
     };
@@ -400,7 +433,7 @@
           recovering = false;
           await loadMe();
           flash = { text: 'Password changed.' };
-          go(me ? homeFor(me.role) : '/login');
+          go(me ? homeFor(me.role) : '/availability');
         });
       },
     };
@@ -412,6 +445,10 @@
   function cellView(c, date) {
     switch (c.state) {
       case 'AVAILABLE':
+        if (!me) {
+          return { cls: 'c-free', text: 'Book', title: 'Log in to book',
+            href: `#/login${qs({ next: `/book${qs({ facility: c.f, date, hour: c.h })}` })}` };
+        }
         return BOOKERS.includes(me.role)
           ? { cls: 'c-free', text: 'Book', href: `#/book${qs({ facility: c.f, date, hour: c.h })}`, title: `Available, ${slotLabel(c.h)}` }
           : { cls: 'c-free c-ro', text: 'Available', title: 'Available' };
@@ -419,7 +456,7 @@
         if (c.yours) return { cls: 'c-yours', text: `Yours · ${c.booking_id}`, href: `#/booking/${c.booking_id}`, title: 'Your booking' };
         if (c.user_name) {
           return { cls: 'c-booked', text: `Booked · ${c.user_name}`, title: `Booked by ${c.user_name}`,
-            href: me.role === 'ADMIN' ? `#/booking/${c.booking_id}` : null };
+            href: me && me.role === 'ADMIN' ? `#/booking/${c.booking_id}` : null };
         }
         return { cls: 'c-booked', text: 'Booked', title: 'Already booked' };
       case 'PASSED':
@@ -443,14 +480,14 @@
   }
 
   async function pageAvailability({ q }) {
-    const staff = REPORTERS.includes(me.role);
-    const today = me.today;
-    const horizon = addDays(today, me.horizon);
+    const staff = Boolean(me && REPORTERS.includes(me.role));
+    const today = site.today;
+    const horizon = addDays(today, site.horizon);
     let date = q.get('date') || today;
     let notice = null;
     if (!validDate(date)) { date = today; notice = 'That date is not valid. Showing today.'; }
     if (!staff && date < today) { date = today; notice = 'Past dates cannot be viewed. Showing today.'; }
-    if (!staff && date > horizon) { date = horizon; notice = `Bookings can be made up to ${me.horizon} days ahead.`; }
+    if (!staff && date > horizon) { date = horizon; notice = `Bookings can be made up to ${site.horizon} days ahead.`; }
     const g = await rpc('availability', { p_date: date });
     let fac = g.facilities.some((f) => f.id === q.get('fac')) ? q.get('fac') : (g.facilities[0] || {}).id;
     const prev = staff || date > today ? addDays(date, -1) : null;
@@ -461,9 +498,10 @@
     return {
       title: 'Availability',
       body: html`<div class="head">
-        <h1>${me.role === 'MANAGER' ? 'Facility schedule' : 'Availability'}</h1>
-        <p class="sub">${longDate(date)} · ${hourLabel(g.open_hour)}–${hourLabel(g.close_hour)}, 1-hour slots${BOOKERS.includes(me.role) ? '' : ' · view only'}</p>
+        <h1>${me && me.role === 'MANAGER' ? 'Facility schedule' : 'Availability'}</h1>
+        <p class="sub">${longDate(date)} · ${hourLabel(g.open_hour)}–${hourLabel(g.close_hour)}, 1-hour slots${!me || BOOKERS.includes(me.role) ? '' : ' · view only'}</p>
       </div>
+      ${!me ? html`<p class="msg" role="status">You are viewing as a guest. <a href="#/login">Log in</a> or <a href="#/signup">create an account</a> to book a slot.</p>` : ''}
       ${notice ? html`<p class="msg" role="status">${notice}</p>` : ''}
       <nav class="datebar" aria-label="Choose date">
         ${prev ? html`<a href="${link(prev, fac)}" rel="prev">← Prev</a>` : html`<span class="muted">← Prev</span>`}
@@ -728,7 +766,7 @@
     ]);
     const holders = users.filter((u) => HOLDERS.includes(u.role));
     const input = b ? { user: b.user_id, facility: b.facility_id, date: b.booking_date, hour: b.start_hour }
-      : { user: q.get('user') || '', facility: q.get('facility') || '', date: q.get('date') || me.today, hour: q.get('hour') || '' };
+      : { user: q.get('user') || '', facility: q.get('facility') || '', date: q.get('date') || site.today, hour: q.get('hour') || '' };
     const blocked = b && (b.status !== 'CONFIRMED' ? 'Only confirmed bookings can be moved.'
       : !b.cancellable ? 'This booking has already started and can no longer be moved.' : null);
     const back = b ? `#/booking/${b.booking_id}` : '#/admin/bookings';
@@ -747,7 +785,7 @@
           ${options(facilities, input.facility, (f) => f.facility_id, (f) => f.name + (f.status !== 'ACTIVE' ? ' (maintenance)' : ''),
             (f) => (f.status !== 'ACTIVE' ? ' disabled' : ''))}</select>
         <label for="date">Date</label>
-        <input type="date" id="date" name="date" value="${input.date}" min="${me.today}" max="${addDays(me.today, me.horizon)}" required>
+        <input type="date" id="date" name="date" value="${input.date}" min="${site.today}" max="${addDays(site.today, site.horizon)}" required>
         <label for="hour">Time</label>
         <select id="hour" name="hour" required><option value="">Choose a time</option>${hourOptions(input.hour)}</select>
         <span></span>
@@ -837,7 +875,7 @@
           <button class="btn btn-quiet" type="submit">${active ? 'Set to maintenance' : 'Set active'}</button></form></section>
       ${!active ? (upcoming.length ? affectedBlock(upcoming, `Upcoming confirmed bookings (${upcoming.length})`) : html`<p class="empty">No upcoming bookings on this facility.</p>`)
         : upcoming.length ? html`<section class="block"><h2>Upcoming bookings</h2><p>${upcoming.length} confirmed.
-          <a href="#/admin/bookings${qs({ facility: f.facility_id, status: 'CONFIRMED', from: me.today })}">View in booking records</a></p></section>` : ''}
+          <a href="#/admin/bookings${qs({ facility: f.facility_id, status: 'CONFIRMED', from: site.today })}">View in booking records</a></p></section>` : ''}
       <p><a href="#/admin/facilities">Back to facilities</a></p>`,
       mount(root) {
         onSubmit(root, '#rename', async (v) => {
@@ -865,15 +903,15 @@
     return {
       title: 'Operating schedule',
       body: html`<div class="head"><h1>Operating schedule</h1>
-        <p class="sub">Open ${hourLabel(me.open_hour)}–${hourLabel(me.close_hour)} every day, 1-hour slots, last slot starts ${hourLabel(me.close_hour - 1)}.</p></div>
+        <p class="sub">Open ${hourLabel(site.open_hour)}–${hourLabel(site.close_hour)} every day, 1-hour slots, last slot starts ${hourLabel(site.close_hour - 1)}.</p></div>
       ${x.notice ? html`<p class="msg" role="status">${x.notice}</p>` : ''}
       ${affectedBlock(x.affected, x.heading)}
       <section class="block"><h2>Opening hours</h2>
         <form id="hours" class="row">
           <label for="open_hour">Opens</label>
-          <select id="open_hour" name="open_hour">${options(range(0, 24), me.open_hour, (h) => h, hourLabel)}</select>
+          <select id="open_hour" name="open_hour">${options(range(0, 24), site.open_hour, (h) => h, hourLabel)}</select>
           <label for="close_hour">Closes</label>
-          <select id="close_hour" name="close_hour">${options(range(1, 25), me.close_hour, (h) => h, hourLabel)}</select>
+          <select id="close_hour" name="close_hour">${options(range(1, 25), site.close_hour, (h) => h, hourLabel)}</select>
           <button class="btn btn-quiet" type="submit">Save hours</button>
         </form>
         <p class="small muted">Bookings outside new hours are listed after saving. They are not cancelled automatically.</p></section>
@@ -886,7 +924,7 @@
               <button class="linkbtn danger" type="submit">Remove</button></form></td></tr>`)}</tbody></table>`}
         <h3>Add closure</h3>
         <form id="block" class="grid-form">
-          <label for="b-date">Date</label><input type="date" id="b-date" name="block_date" min="${me.today}" required>
+          <label for="b-date">Date</label><input type="date" id="b-date" name="block_date" min="${site.today}" required>
           <label for="b-fac">Facility</label>
           <select id="b-fac" name="facility_id"><option value="">All facilities</option>${options(facilities, '', (f) => f.facility_id, (f) => f.name)}</select>
           <label for="b-hour">Time</label>
@@ -898,7 +936,7 @@
         onSubmit(root, '#hours', async (v) => {
           const outside = await rpc('set_hours', { p_open: Number(v.open_hour), p_close: Number(v.close_hour) });
           await loadMe();
-          const label = `Operating hours set to ${hourLabel(me.open_hour)}–${hourLabel(me.close_hour)}.`;
+          const label = `Operating hours set to ${hourLabel(site.open_hour)}–${hourLabel(site.close_hour)}.`;
           if (!outside.length) { flash = { text: label }; route(); return; }
           show(await pageSchedule(ctx, { notice: `${label} ${outside.length} upcoming booking${outside.length === 1 ? ' falls' : 's fall'} outside the new hours. They were not cancelled.`,
             affected: outside, heading: 'Bookings outside the new hours' }));
@@ -922,21 +960,20 @@
   // ===========================================================================================
   // Admin: users (rule 4)
   // ===========================================================================================
-  const statusText = { ACTIVE: 'Active', INACTIVE: 'Inactive', INVITED: 'Invited, no account yet' };
+  const statusText = { ACTIVE: 'Active', INACTIVE: 'Inactive' };
 
   async function pageUsers({ q }) {
     const filters = { q: q.get('q') || '', role: q.get('role') || '', status: q.get('status') || '' };
     const list = await rpc('list_users', { p_q: filters.q || null, p_role: filters.role || null, p_status: filters.status || null });
     return {
       title: 'Users',
-      body: html`<div class="head"><h1>Users</h1><p class="sub">Only invited people can create an account. Only students, lecturers and staff can hold bookings.</p></div>
+      body: html`<div class="head"><h1>Users</h1><p class="sub">People create their own accounts. Only students, lecturers and staff can hold bookings.</p></div>
       <form id="filters" class="filters">
         <div><label for="q">User ID, name or email</label><input id="q" name="q" value="${filters.q}"></div>
         <div><label for="role">Role</label><select id="role" name="role"><option value="">All</option>${options(Object.keys(ROLE), filters.role, (r) => r, (r) => ROLE[r])}</select></div>
         <div><label for="status">Status</label><select id="status" name="status"><option value="">All</option>${options(Object.keys(statusText), filters.status, (s) => s, (s) => statusText[s])}</select></div>
         <div class="filters-act"><button class="btn btn-quiet" type="submit">Search</button> <a href="#/admin/users">Clear</a></div>
       </form>
-      <p><a class="btn" href="#/admin/users/new">Invite user</a></p>
       ${!list.length ? html`<p class="empty">No users match.</p>` : html`<table class="tbl">
         <thead><tr><th scope="col">User ID</th><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Status</th></tr></thead>
         <tbody>${list.map((u) => html`<tr${new Raw(u.status !== 'ACTIVE' ? ' class="row-off"' : '')}>
@@ -951,29 +988,6 @@
     };
   }
 
-  function pageInvite() {
-    return {
-      title: 'Invite user',
-      body: html`<div class="head"><h1>Invite user</h1>
-        <p class="sub">Then send them the site link. They choose "First time here? Create your password" and sign up with this email.</p></div>
-      <form id="f" class="grid-form" autocomplete="off">
-        <label for="email">Email</label><input id="email" name="email" type="email" required maxlength="120">
-        <label for="user_id">User ID <span class="muted">(NIM / NIP)</span></label>
-        <input id="user_id" name="user_id" required pattern="[A-Za-z0-9]{3,20}" maxlength="20">
-        <label for="name">Full name</label><input id="name" name="name" required maxlength="80">
-        <label for="role">Role</label><select id="role" name="role">${options(Object.keys(ROLE), 'STUDENT', (r) => r, (r) => ROLE[r])}</select>
-        <span></span><div class="row"><button class="btn" type="submit">Invite</button><a href="#/admin/users">Back</a></div>
-      </form>`,
-      mount(root) {
-        onSubmit(root, '#f', async (v) => {
-          await rpc('invite_user', { p_email: v.email, p_user_id: v.user_id, p_name: v.name, p_role: v.role });
-          flash = { text: `${v.name.trim()} is invited. Send them the link to this site.` };
-          go(`/admin/user/${v.user_id.trim()}`);
-        });
-      },
-    };
-  }
-
   async function pageUser({ m }) {
     const u = await rpc('get_user', { p_user_id: m[1] });
     const self = u.user_id === me.user_id;
@@ -981,16 +995,23 @@
       title: u.name,
       body: html`<div class="head"><h1>${u.name} <span class="muted id">${u.user_id}</span></h1>
         <p class="sub">${ROLE[u.role]} · ${statusText[u.status]} · ${u.email}</p></div>
-      <dl class="dl"><dt>Invited</dt><dd class="num">${u.invited_at} WIB</dd>
-        <dt>Account created</dt><dd class="num">${u.registered_at ? `${u.registered_at} WIB` : 'Not yet'}</dd></dl>
-      <section class="block"><h2>Account</h2>
-        ${u.status === 'INVITED' ? html`<form id="uninvite" class="row" data-confirm="Withdraw the invitation for ${u.email}?">
-            <button class="btn btn-danger" type="submit">Withdraw invitation</button></form>`
-          : html`<form id="status" class="row"${new Raw(u.status === 'ACTIVE' ? ` data-confirm="${fmt(`Deactivate ${u.name}? They will not be able to use the site or book. Their bookings are kept.`)}"` : '')}>
-            <button class="btn btn-quiet" type="submit"${new Raw(self ? ' disabled' : '')}>${u.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}</button></form>
-            <p class="small muted">Forgotten passwords: the user picks "Forgot password?" on the log-in page.</p>`}
+      <dl class="dl"><dt>Account created</dt><dd class="num">${u.registered_at} WIB</dd></dl>
+      <section class="block"><h2>Role</h2>
+        <form id="role" class="row">
+          <label for="new-role" class="sr">Role</label>
+          <select id="new-role" name="role">${options(Object.keys(ROLE), u.role, (r) => r, (r) => ROLE[r])}</select>
+          <button class="btn btn-quiet" type="submit">Change role</button>
+        </form>
+        <p class="small muted">Administrators manage everything. Facility managers see the schedule and reports.
+          Only students, lecturers and staff can book; existing bookings are kept when a role changes.
+          ${self ? 'This is your own account: if you stop being an administrator you lose access to these pages.' : ''}</p>
       </section>
-      ${HOLDERS.includes(u.role) && u.status !== 'INVITED' ? html`<section class="block"><h2>Recent bookings</h2>
+      <section class="block"><h2>Account</h2>
+        <form id="status" class="row"${new Raw(u.status === 'ACTIVE' ? ` data-confirm="${fmt(`Deactivate ${u.name}? They will not be able to use the site or book. Their bookings are kept.`)}"` : '')}>
+          <button class="btn btn-quiet" type="submit"${new Raw(self ? ' disabled' : '')}>${u.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}</button></form>
+        <p class="small muted">Forgotten passwords: the user picks "Forgot password?" on the log-in page.</p>
+      </section>
+      ${HOLDERS.includes(u.role) ? html`<section class="block"><h2>Recent bookings</h2>
         ${!u.recent.length ? html`<p class="empty">No bookings yet.</p>` : html`<table class="tbl">
           <thead><tr><th scope="col">Booking ID</th><th scope="col">Date</th><th scope="col">Time</th><th scope="col">Facility</th><th scope="col">Status</th></tr></thead>
           <tbody>${u.recent.map((b) => html`<tr${new Raw(b.status === 'CANCELLED' ? ' class="row-off"' : '')}><td><a class="id" href="#/booking/${b.booking_id}">${b.booking_id}</a></td>
@@ -999,15 +1020,56 @@
       </section>` : ''}
       <p><a href="#/admin/users">Back to users</a></p>`,
       mount(root) {
+        const sel = root.querySelector('#new-role');
+        onSubmit(root, '#role', async (v, form) => {
+          if (v.role === u.role) throw new Error(`${u.name} is already ${ROLE[u.role].toLowerCase()}`);
+          const msg = self && v.role !== 'ADMIN'
+            ? `Change your own role to ${ROLE[v.role]}? You will no longer be an administrator.`
+            : `Change ${u.name} from ${ROLE[u.role]} to ${ROLE[v.role]}?`;
+          if (!(await confirmDialog(msg))) { sel.value = u.role; return; }
+          await rpc('set_user_role', { p_user_id: u.user_id, p_role: v.role });
+          if (self) {
+            await loadMe();
+            flash = { text: `Your role is now ${ROLE[me.role]}.` };
+            go(homeFor(me.role));
+            return;
+          }
+          flash = { text: `${u.name} is now ${ROLE[v.role]}.` };
+          route();
+        });
         onSubmit(root, '#status', async () => {
           await rpc('set_user_status', { p_user_id: u.user_id, p_status: u.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE' });
           flash = { text: u.status === 'ACTIVE' ? 'Account deactivated. Existing bookings were kept.' : 'Account activated.' };
           route();
         });
-        onSubmit(root, '#uninvite', async () => {
-          await rpc('cancel_invite', { p_user_id: u.user_id });
-          flash = { text: 'Invitation withdrawn.' };
-          go('/admin/users');
+      },
+    };
+  }
+
+  // ===========================================================================================
+  // Own account: change password
+  // ===========================================================================================
+  function pageAccount() {
+    return {
+      title: 'Account',
+      body: html`<div class="head"><h1>Account</h1><p class="sub">${me.name} · ${me.user_id} · ${ROLE[me.role]} · ${me.email}</p></div>
+      <section class="block"><h2>Change password</h2>
+        <form id="f" class="stack narrow" novalidate>
+          <label for="password">New password <span class="muted">(at least 8 characters)</span></label>
+          <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+          <label for="password2">Repeat new password</label>
+          <input id="password2" name="password2" type="password" autocomplete="new-password" minlength="8" required>
+          <div class="row"><button class="btn" type="submit">Save password</button></div>
+        </form></section>`,
+      mount(root) {
+        onSubmit(root, '#f', async ({ password, password2 }, form) => {
+          if (password.length < 8) throw new Error('Password must be at least 8 characters');
+          if (password !== password2) throw new Error('The two passwords are not the same');
+          const { error } = await sb.auth.updateUser({ password });
+          if (error) throw new Error(/same/i.test(error.message) ? 'That is already your password.' : error.message);
+          form.reset();
+          flash = { text: 'Password changed.' };
+          route();
         });
       },
     };
@@ -1038,7 +1100,7 @@
 
   async function pageDaily({ q }) {
     const asked = q.get('date');
-    const date = validDate(asked) ? asked : me.today;
+    const date = validDate(asked) ? asked : site.today;
     const r = await rpc('daily_report', { p_date: date });
     const facilities = r.per_facility;
     const confirmed = r.rows.filter((x) => x.status === 'CONFIRMED');
@@ -1109,7 +1171,7 @@
 
   async function pageMonthly({ q }) {
     const asked = q.get('month');
-    const month = validMonth(asked) ? asked : me.today.slice(0, 7);
+    const month = validMonth(asked) ? asked : site.today.slice(0, 7);
     const r = await rpc('monthly_report', { p_month: month });
     const t = r.per_facility.reduce((a, f) => ({ confirmed: a.confirmed + num(f.confirmed), cancelled: a.cancelled + num(f.cancelled), capacity: a.capacity + num(f.capacity) }),
       { confirmed: 0, cancelled: 0, capacity: 0 });

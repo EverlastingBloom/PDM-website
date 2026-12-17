@@ -89,7 +89,7 @@ test('rule 4: manager, admin and inactive users cannot hold bookings', async () 
 test('admin books on behalf of a user; rules 3 and 5 still apply', async () => {
   const b = await book('ADMIN', 'BSK', 10, { p_user: 'D6123' });
   assert.strictEqual(b.user_id, 'D6123');
-  assert.strictEqual(b.created_by_name, 'Your Name');
+  assert.strictEqual(b.created_by_name, 'Facility Administrator');
   assert.strictEqual(await bookCode('ADMIN', 'BSK', 10, { p_user: 'S1001' }), 'SLOT_TAKEN');
   await assert.rejects(book('ADMIN', 'FTS', 10, { p_user: 'D6123' }),
     (e) => e.hint === 'USER_CONFLICT' && /Budi Santoso already has/.test(e.message));

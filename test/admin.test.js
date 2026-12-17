@@ -2,7 +2,8 @@
 // Admin functions (FR-13..FR-15, rule 4) and the security of the database itself (NFR-01).
 const test = require('node:test');
 const assert = require('node:assert');
-const { freshDb, closeTemplate } = require('./db');
+const { freshDb, closeTemplate, signUp, SCHEMA, SUPABASE_STUBS } = require('./db');
+const { execSync } = require('node:child_process');
 
 const DAY = '2026-03-02';
 let t;
@@ -23,9 +24,12 @@ test('direct table access is refused; only the listed functions can be called', 
       await tx.query(`update facilities set status = 'MAINTENANCE'`);
     }), /permission denied/);
   }
-  // signed-out visitors cannot call anything
+  // signed-out visitors can only look at the grid
   assert.match(await t.code(null, 'whoami'), /permission denied/);
-  assert.match(await t.code(null, 'availability', { p_date: DAY }), /permission denied/);
+  assert.match(await t.code(null, 'book_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 9 }), /permission denied/);
+  assert.match(await t.code(null, 'my_bookings', { p_tab: 'upcoming' }), /permission denied/);
+  assert.match(await t.code(null, 'daily_report', { p_date: DAY }), /permission denied/);
+  assert.match(await t.code(null, 'list_users', {}), /permission denied/);
   // internal helpers are not callable from the page
   assert.match(await t.code('ADMIN', 'fail', { p_code: 'X', p_msg: 'x' }), /permission denied/);
   assert.match(await t.code('S1', 'booking_json', { p_id: 'x' }), /permission denied/);
@@ -38,8 +42,7 @@ test('every admin function refuses students and the manager', async () => {
     ['rename_facility', { p_id: 'BSK', p_name: 'X' }], ['set_facility_status', { p_id: 'BSK', p_status: 'MAINTENANCE' }],
     ['facility_upcoming', { p_id: 'BSK' }],
     ['add_block', { p_date: DAY, p_facility: 'BSK', p_hour: 9, p_reason: 'x' }], ['remove_block', { p_id: 1 }],
-    ['invite_user', { p_email: 'x@y.z', p_user_id: 'X123', p_name: 'X', p_role: 'ADMIN' }],
-    ['cancel_invite', { p_user_id: '2702000002' }], ['set_user_status', { p_user_id: '2702000002', p_status: 'INACTIVE' }],
+    ['set_user_role', { p_user_id: '2702000001', p_role: 'NOT_A_ROLE' }], ['set_user_status', { p_user_id: '2702000002', p_status: 'INACTIVE' }],
     ['get_user', { p_user_id: '2702000002' }], ['cancel_bookings', { p_ids: ['x'], p_reason: 'x' }],
   ];
   for (const [fn, args] of calls) {
@@ -56,36 +59,102 @@ test('every admin function refuses students and the manager', async () => {
   }
 });
 
-test('sign-up is invite only', async () => {
-  await assert.rejects(t.db.query(`insert into auth.users (email) values ('stranger@gmail.com')`), /NOT_INVITED/);
-  await t.call('ADMIN', 'invite_user', { p_email: ' New.Student@Binus.ac.id ', p_user_id: '2702000123', p_name: 'New  Student', p_role: 'STUDENT' });
-  await t.db.query(`insert into auth.users (email) values ('new.student@binus.ac.id')`);
-  const p = (await t.db.query(`select user_id, name, role from profiles where email = 'new.student@binus.ac.id'`)).rows[0];
-  assert.deepStrictEqual(p, { user_id: '2702000123', name: 'New Student', role: 'STUDENT' });
-  assert.strictEqual(await t.code('ADMIN', 'invite_user', { p_email: 'other@binus.ac.id', p_user_id: '2702000123', p_name: 'X', p_role: 'STUDENT' }), 'DUPLICATE');
-  assert.strictEqual(await t.code('ADMIN', 'invite_user', { p_email: 'not-an-email', p_user_id: 'X1234', p_name: 'X', p_role: 'STUDENT' }), 'INVALID');
-  assert.strictEqual(await t.code('ADMIN', 'cancel_invite', { p_user_id: '2702000123' }), 'INVALID');
+test('visitors who are not logged in can see the grid, without names', async () => {
+  await book('S1', 'BSK', 9);
+  const g = await t.call(null, 'availability', { p_date: DAY });
+  const c = g.cells.find((x) => x.f === 'BSK' && x.h === 9);
+  assert.deepStrictEqual([c.state, c.yours, c.user_name, c.booking_id], ['BOOKED', false, undefined, undefined]);
+  assert.strictEqual(g.cells.filter((x) => x.state === 'AVAILABLE').length, 51);
+  assert.strictEqual(await t.code(null, 'availability', { p_date: '2026-01-01' }), 'DATE_INVALID');
+  assert.strictEqual((await t.call(null, 'list_facilities', {})).length, 4);
+  const info = await t.call(null, 'site_info', {});
+  assert.deepStrictEqual([info.today, info.open_hour, info.close_hour, info.horizon], [DAY, 6, 19, 30]);
+});
+
+test('anyone can sign up as student, lecturer or staff; never as manager or admin', async () => {
+  const id = await signUp(t.db, 'new.student@gmail.com', '2702000123', '  Nadia   Putri ', 'LECTURER');
+  const p = (await t.db.query('select user_id, name, role, status from profiles where id = $1', [id])).rows[0];
+  assert.deepStrictEqual(p, { user_id: '2702000123', name: 'Nadia Putri', role: 'LECTURER', status: 'ACTIVE' });
+  assert.strictEqual(await t.code(id, 'book_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 9 }), 'OK');
+  await assert.rejects(signUp(t.db, 'sneaky@gmail.com', 'X9999', 'Sneaky', 'ADMIN'), /INVALID_ROLE/);
+  await assert.rejects(signUp(t.db, 'sneaky@gmail.com', 'X9999', 'Sneaky', 'MANAGER'), /INVALID_ROLE/);
+  await assert.rejects(signUp(t.db, 'copy@gmail.com', '2702000001', 'Copy Cat', 'STUDENT'), /USER_ID_TAKEN/);
+  await assert.rejects(signUp(t.db, 'bad@gmail.com', 'no spaces!', 'Bad', 'STUDENT'), /INVALID_USER_ID/);
+  // an account made in the Supabase dashboard (no form data) still gets a usable profile
+  const plain = (await t.db.query(`insert into auth.users (email) values ('plain@gmail.com') returning id`)).rows[0].id;
+  const q = (await t.db.query('select user_id, name, role from profiles where id = $1', [plain])).rows[0];
+  assert.match(q.user_id, /^U[0-9A-F]{9}$/);
+  assert.deepStrictEqual([q.name, q.role], ['plain', 'STUDENT']);
+});
+
+test('the admin from the ADMIN block exists without signing up', async () => {
+  const u = (await t.db.query(`select u.email, u.email_confirmed_at is not null as confirmed, p.user_id, p.role
+    from auth.users u join profiles p on p.id = u.id where p.user_id = 'A0001'`)).rows[0];
+  assert.deepStrictEqual(u, { email: 'admin@binus.ac.id', confirmed: true, user_id: 'A0001', role: 'ADMIN' });
+  const ident = (await t.db.query(`select provider, identity_data->>'email' as email from auth.identities`)).rows;
+  assert.deepStrictEqual(ident, [{ provider: 'email', email: 'admin@binus.ac.id' }]);
+});
+
+test('admin changes roles: user to admin, admin to user, never the last admin', async () => {
+  assert.strictEqual(await t.code('ADMIN', 'set_user_role', { p_user_id: 'A0001', p_role: 'STUDENT' }), 'LAST_ADMIN');
+  assert.strictEqual(await t.code('ADMIN', 'set_user_role', { p_user_id: '2702000001', p_role: 'BOSS' }), 'INVALID');
+  assert.strictEqual(await t.code('ADMIN', 'set_user_role', { p_user_id: 'nobody', p_role: 'ADMIN' }), 'NOT_FOUND');
+  await t.call('ADMIN', 'set_user_role', { p_user_id: '2702000001', p_role: 'ADMIN' });
+  assert.strictEqual((await t.call('S1', 'whoami')).role, 'ADMIN');
+  assert.strictEqual(await t.code('S1', 'list_users', {}), 'OK');
+  assert.strictEqual(await t.code('S1', 'book_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 9 }), 'USER_INVALID');
+  // now the original admin can step down to a normal user
+  await t.call('ADMIN', 'set_user_role', { p_user_id: 'A0001', p_role: 'STAFF' });
+  assert.strictEqual(await t.code('ADMIN', 'list_users', {}), 'FORBIDDEN');
+  assert.strictEqual(await t.code('ADMIN', 'book_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 9 }), 'OK');
+  // and the new admin gives it back
+  await t.call('S1', 'set_user_role', { p_user_id: 'A0001', p_role: 'ADMIN' });
+  assert.strictEqual(await t.code('ADMIN', 'list_users', {}), 'OK');
+  await t.call('ADMIN', 'set_user_role', { p_user_id: 'M0001', p_role: 'STUDENT' });
+  assert.strictEqual(await t.code('MANAGER', 'daily_report', { p_date: DAY }), 'FORBIDDEN');
 });
 
 test('users: list, deactivate, reactivate', async () => {
-  await t.call('ADMIN', 'invite_user', { p_email: 'pending@binus.ac.id', p_user_id: 'P0001', p_name: 'Pending Person', p_role: 'STAFF' });
   const all = await t.call('ADMIN', 'list_users', {});
-  assert.strictEqual(all.length, 8);
+  assert.strictEqual(all.length, 7);
   assert.strictEqual(all[0].role, 'ADMIN');
-  assert.strictEqual(all.find((u) => u.user_id === 'P0001').status, 'INVITED');
   assert.strictEqual((await t.call('ADMIN', 'list_users', { p_status: 'INACTIVE' })).length, 1);
   assert.strictEqual((await t.call('ADMIN', 'list_users', { p_q: 'siti' }))[0].user_id, '2702000002');
-  await t.call('ADMIN', 'cancel_invite', { p_user_id: 'P0001' });
+  assert.strictEqual((await t.call('ADMIN', 'list_users', { p_role: 'LECTURER' }))[0].user_id, 'D6123');
 
   await book('S2', 'BSK', 9);
   await t.call('ADMIN', 'set_user_status', { p_user_id: '2702000002', p_status: 'INACTIVE' });
   assert.strictEqual(await t.code('S2', 'whoami'), 'INACTIVE');
   assert.strictEqual(await t.code('S2', 'book_slot', { p_facility: 'FTS', p_date: DAY, p_hour: 10 }), 'INACTIVE');
+  assert.strictEqual(await t.code('S2', 'availability', { p_date: DAY }), 'INACTIVE');
   const u = await t.call('ADMIN', 'get_user', { p_user_id: '2702000002' });
   assert.strictEqual(u.recent.length, 1, 'bookings are kept');
   assert.strictEqual(await t.code('ADMIN', 'set_user_status', { p_user_id: 'A0001', p_status: 'INACTIVE' }), 'INVALID');
   await t.call('ADMIN', 'set_user_status', { p_user_id: '2702000002', p_status: 'ACTIVE' });
   assert.strictEqual(await t.code('S2', 'whoami'), 'OK');
+  // deactivating another admin is fine while one active admin remains
+  await t.call('ADMIN', 'set_user_role', { p_user_id: 'S1001', p_role: 'ADMIN' });
+  assert.strictEqual(await t.code('ADMIN', 'set_user_status', { p_user_id: 'S1001', p_status: 'INACTIVE' }), 'OK');
+});
+
+test('reset.sql clears an older install so schema.sql runs again', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { PGlite } = await import('@electric-sql/pglite');
+  const old = execSync('git show ede4aa1:docs/supabase/schema.sql', { cwd: path.join(__dirname, '..') }).toString();
+  const reset = fs.readFileSync(path.join(__dirname, '..', 'docs', 'supabase', 'reset.sql'), 'utf8');
+  const db = new PGlite();
+  try {
+    await db.exec(SUPABASE_STUBS);
+    await db.exec(old);
+    await db.exec(reset);
+    await db.exec(SCHEMA);
+    const n = (await db.query(`select count(*)::int as n from profiles where role = 'ADMIN'`)).rows[0].n;
+    assert.strictEqual(n, 1);
+    assert.strictEqual((await db.query(`select to_regclass('public.invites') as t`)).rows[0].t, null);
+  } finally {
+    await db.close();
+  }
 });
 
 test('facilities: add, rename, maintenance lists bookings but keeps them', async () => {

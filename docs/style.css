@@ -44,6 +44,8 @@ h1 .id { font-size: 20px; }
 .nav a[aria-current] { border-bottom-color: var(--ink); }
 .who { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 .who .sep { color: var(--muted); }
+.who a.me { color: var(--ink); text-decoration: none; }
+.who a.me:hover { text-decoration: underline; }
 
 /* ---- page ---- */
 .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 16px 40px; }
