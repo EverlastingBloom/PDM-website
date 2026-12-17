@@ -1,0 +1,30 @@
+<div class="head">
+  <h1>Booking <span class="id"><%= b.booking_id %></span></h1>
+  <p class="sub"><%= view.statusLabel(b.status) %> · <%= b.facility_name %> · <%= time.longDate(b.booking_date) %> · <%= time.slotLabel(b.start_hour) %></p>
+</div>
+<%- include('partials/msg') %>
+<dl class="dl">
+  <dt>Booking ID</dt><dd class="id"><%= b.booking_id %></dd>
+  <dt>Status</dt><dd><%= view.statusLabel(b.status) %></dd>
+  <dt>Facility</dt><dd><%= b.facility_name %></dd>
+  <dt>Date</dt><dd><%= time.longDate(b.booking_date) %></dd>
+  <dt>Time</dt><dd class="num"><%= time.slotLabel(b.start_hour) %></dd>
+  <dt>Booked for</dt><dd><%= b.user_name %> <span class="muted"><%= b.user_id %> · <%= view.ROLE_LABEL[b.user_role] %></span></dd>
+  <dt>Booked at</dt><dd class="num"><%= time.fmtStamp(b.created_at) %> WIB<% if (b.created_by !== b.user_id) { %> <span class="muted">by <%= b.created_by_name %></span><% } %></dd>
+<% if (b.status === 'CANCELLED') { %>  <dt>Cancelled at</dt><dd class="num"><%= time.fmtStamp(b.cancelled_at) %> WIB <span class="muted">by <%= b.cancelled_by_name %></span></dd>
+<% if (b.cancel_reason) { %>  <dt>Reason</dt><dd><% if (movedTo) { %>Moved to <a class="id" href="/bookings/<%= movedTo %>"><%= movedTo %></a><% } else { %><%= b.cancel_reason %><% } %></dd>
+<% } } %></dl>
+<% if (cancellable) { %>
+<form method="post" action="<%= user.role === 'ADMIN' ? '/admin' : '' %>/bookings/<%= b.booking_id %>/cancel" class="stack narrow" data-confirm="Cancel this booking? The slot becomes available to others immediately.">
+  <%- include('partials/csrf') %>
+  <label for="reason">Reason <span class="muted">(optional)</span></label>
+  <input id="reason" name="reason" maxlength="200">
+  <div class="row">
+    <button class="btn btn-danger" type="submit">Cancel booking</button>
+<% if (user.role === 'ADMIN') { %>    <a href="/admin/bookings/<%= b.booking_id %>/edit">Move booking</a>
+<% } %>  </div>
+</form>
+<% } else if (b.status === 'CONFIRMED') { %>
+<p class="muted">This slot has started, so the booking can no longer be cancelled.</p>
+<% } %>
+<p><a href="<%= user.role === 'ADMIN' ? '/admin/bookings' : '/bookings' %>">Back to <%= user.role === 'ADMIN' ? 'booking records' : 'my bookings' %></a> · <a href="/availability?date=<%= b.booking_date %>">Availability on this date</a></p>

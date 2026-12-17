@@ -1,0 +1,7 @@
+<div class="head">
+  <h1><%= title %></h1>
+  <p class="sub"><%= locals.status ? 'Error ' + status : '' %></p>
+</div>
+<% if (locals.status === 500 && !(locals.config && config.IS_PROD)) { %><pre class="trace"><%= message %></pre>
+<% } else { %><p><%= message %></p>
+<% } %><p><a href="/">Back to start</a></p>

@@ -1,0 +1,44 @@
+<div class="head">
+  <h1><%= u.name %> <span class="muted id"><%= u.user_id %></span></h1>
+  <p class="sub"><%= view.ROLE_LABEL[u.role] %> · <%= u.status === 'ACTIVE' ? 'Active' : 'Inactive' %><% if (locked) { %> · Locked until <%= time.fmtStamp(u.locked_until) %> WIB<% } %></p>
+</div>
+<%- include('../partials/msg') %>
+<section class="block">
+  <h2>Account</h2>
+  <div class="row">
+    <form method="post" action="/admin/users/<%= encodeURIComponent(u.user_id) %>" class="inline"<% if (u.status === 'ACTIVE') { %> data-confirm="Deactivate <%= u.name %>? They will be logged out and cannot log in or book."<% } %>>
+      <%- include('../partials/csrf') %><input type="hidden" name="action" value="status">
+      <input type="hidden" name="status" value="<%= u.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE' %>">
+      <button class="btn btn-quiet" type="submit"<% if (u.user_id === user.user_id) { %> disabled<% } %>><%= u.status === 'ACTIVE' ? 'Deactivate' : 'Activate' %></button>
+    </form>
+<% if (locked || u.failed_attempts > 0) { %>    <form method="post" action="/admin/users/<%= encodeURIComponent(u.user_id) %>" class="inline">
+      <%- include('../partials/csrf') %><input type="hidden" name="action" value="unlock">
+      <button class="btn btn-quiet" type="submit">Unlock</button>
+    </form>
+<% } %>  </div>
+</section>
+<section class="block">
+  <h2>Reset password</h2>
+  <form method="post" action="/admin/users/<%= encodeURIComponent(u.user_id) %>" class="row" autocomplete="off">
+    <%- include('../partials/csrf') %><input type="hidden" name="action" value="reset">
+    <label for="password">New password</label>
+    <input id="password" name="password" type="password" minlength="8" maxlength="128" required autocomplete="new-password">
+    <button class="btn btn-quiet" type="submit">Reset</button>
+  </form>
+</section>
+<% if (['STUDENT', 'LECTURER', 'STAFF'].includes(u.role)) { %>
+<section class="block">
+  <h2>Recent bookings</h2>
+<% if (!recent.length) { %>  <p class="empty">No bookings yet.</p>
+<% } else { %>
+  <table class="tbl">
+    <thead><tr><th scope="col">Booking ID</th><th scope="col">Date</th><th scope="col">Time</th><th scope="col">Facility</th><th scope="col">Status</th></tr></thead>
+    <tbody>
+<% for (const b of recent) { %>      <tr<% if (b.status === 'CANCELLED') { %> class="row-off"<% } %>><td><a class="id" href="/bookings/<%= b.booking_id %>"><%= b.booking_id %></a></td><td class="num"><%= b.booking_date %></td><td class="num"><%= time.slotLabel(b.start_hour) %></td><td><%= b.facility_name %></td><td><%= view.statusLabel(b.status) %></td></tr>
+<% } %>    </tbody>
+  </table>
+  <p><a href="/admin/bookings?user=<%= encodeURIComponent(u.user_id) %>">All bookings for this user</a> · <a href="/admin/bookings/new?user=<%= encodeURIComponent(u.user_id) %>">Book for this user</a></p>
+<% } %>
+</section>
+<% } %>
+<p><a href="/admin/users">Back to users</a></p>

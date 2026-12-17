@@ -1,0 +1,32 @@
+<div class="head">
+  <h1><%= f.name %> <span class="muted id"><%= f.facility_id %></span></h1>
+  <p class="sub"><%= f.status === 'ACTIVE' ? 'Active, open for booking' : 'Under maintenance, not bookable' %></p>
+</div>
+<%- include('../partials/msg') %>
+<section class="block">
+  <h2>Name</h2>
+  <form method="post" action="/admin/facilities/<%= f.facility_id %>" class="row">
+    <%- include('../partials/csrf') %><input type="hidden" name="action" value="rename">
+    <label for="name" class="sr">Name</label>
+    <input id="name" name="name" value="<%= f.name %>" required maxlength="60">
+    <button class="btn btn-quiet" type="submit">Rename</button>
+  </form>
+</section>
+<section class="block">
+  <h2>Status</h2>
+  <form method="post" action="/admin/facilities/<%= f.facility_id %>" class="row"<% if (f.status === 'ACTIVE') { %> data-confirm="Set <%= f.name %> to maintenance? New bookings will be blocked. Existing bookings are not cancelled automatically."<% } %>>
+    <%- include('../partials/csrf') %><input type="hidden" name="action" value="status">
+    <input type="hidden" name="status" value="<%= f.status === 'ACTIVE' ? 'MAINTENANCE' : 'ACTIVE' %>">
+    <button class="btn btn-quiet" type="submit"><%= f.status === 'ACTIVE' ? 'Set to maintenance' : 'Set active' %></button>
+  </form>
+</section>
+<% if (f.status === 'MAINTENANCE') { %>
+<%- include('../partials/affected', { rows: upcoming, heading: `Upcoming confirmed bookings (${upcoming.length})`, returnTo: `/admin/facilities/${f.facility_id}` }) %>
+<% if (!upcoming.length) { %><p class="empty">No upcoming bookings on this facility.</p><% } %>
+<% } else if (upcoming.length) { %>
+<section class="block">
+  <h2>Upcoming bookings</h2>
+  <p><%= upcoming.length %> confirmed. <a href="/admin/bookings?facility=<%= f.facility_id %>&status=CONFIRMED&from=<%= time.todayWIB() %>">View in booking records</a></p>
+</section>
+<% } %>
+<p><a href="/admin/facilities">Back to facilities</a></p>

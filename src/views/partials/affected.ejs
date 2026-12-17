@@ -1,0 +1,28 @@
+<%# Bulk-cancel list. Locals: rows, heading, returnTo %>
+<% if (rows && rows.length) { %>
+<section class="block">
+  <h2><%= heading %></h2>
+  <form method="post" action="/admin/bookings/bulk-cancel" data-confirm="Cancel the selected bookings? Users keep the record as cancelled.">
+    <%- include('csrf') %>
+    <input type="hidden" name="return" value="<%= returnTo %>">
+    <table class="tbl">
+      <thead><tr><th scope="col"><span class="sr">Select</span></th><th scope="col">Booking ID</th><th scope="col">Date</th><th scope="col">Time</th><th scope="col">Facility</th><th scope="col">User</th></tr></thead>
+      <tbody>
+<% for (const b of rows) { %>        <tr>
+          <td><input type="checkbox" name="ids" value="<%= b.booking_id %>" id="ck-<%= b.booking_id %>" checked></td>
+          <td><label for="ck-<%= b.booking_id %>" class="id"><%= b.booking_id %></label></td>
+          <td class="num"><%= b.booking_date %></td>
+          <td class="num"><%= time.slotLabel(b.start_hour) %></td>
+          <td><%= b.facility_name %></td>
+          <td><%= b.user_name %> <span class="muted"><%= b.user_id %></span></td>
+        </tr>
+<% } %>      </tbody>
+    </table>
+    <div class="row">
+      <label for="bulk-reason">Reason</label>
+      <input id="bulk-reason" name="reason" required maxlength="200" placeholder="e.g. Court maintenance">
+      <button class="btn btn-danger" type="submit">Cancel selected bookings</button>
+    </div>
+  </form>
+</section>
+<% } %>

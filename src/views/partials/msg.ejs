@@ -1,0 +1,3 @@
+<% if (locals.error) { %><p class="msg msg-err" role="alert"<% if (locals.code) { %> data-code="<%= code %>"<% } %>><%= error %></p>
+<% } %><% if (locals.notice) { %><p class="msg" role="status"><%= notice %></p>
+<% } %>

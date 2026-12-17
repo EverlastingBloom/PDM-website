@@ -1,0 +1,62 @@
+<div class="head">
+  <h1>Monthly facility usage report</h1>
+  <p class="sub"><%= time.monthLabel(r.month) %> · Report <span class="id"><%= reportId %></span> · generated <%= time.fmtStamp(new Date(time.now()).toISOString()) %> WIB by <%= user.name %></p>
+</div>
+<%- include('report-nav', { kind: 'monthly' }) %>
+<%- include('../partials/msg') %>
+<form method="get" action="/admin/reports/monthly" class="row noprint">
+  <a href="/admin/reports/monthly?month=<%= prevMonth %>" rel="prev">← Prev</a>
+  <label for="month" class="sr">Month</label><input type="month" id="month" name="month" value="<%= r.month %>" pattern="\d{4}-\d{2}" placeholder="YYYY-MM">
+  <button class="btn btn-quiet" type="submit">Show</button>
+  <a href="/admin/reports/monthly?month=<%= nextMonth %>" rel="next">Next →</a>
+  <span class="spacer"></span>
+  <a href="/admin/reports/monthly?month=<%= r.month %>&format=csv">Download CSV</a>
+  <button class="btn btn-quiet" type="button" data-print>Print</button>
+</form>
+<% if (r.empty) { %><p class="empty">No reservations found for <%= time.monthLabel(r.month) %>.</p><% } %>
+<dl class="stats">
+  <div><dt>Booked</dt><dd class="num"><%= r.totals.confirmed %></dd></div>
+  <div><dt>Cancelled</dt><dd class="num"><%= r.totals.cancelled %></dd></div>
+  <div><dt>Cancellation rate</dt><dd class="num"><%= r.totals.cancelRate %>%</dd></div>
+  <div><dt>Overall usage</dt><dd class="num"><%= r.totals.usage %>%</dd></div>
+</dl>
+<section class="block">
+  <h2>Per facility</h2>
+  <table class="tbl">
+    <thead><tr><th scope="col">Facility</th><th scope="col" class="r">Booked</th><th scope="col" class="r">Cancelled</th><th scope="col" class="r">Cancel rate</th><th scope="col" class="r">Capacity</th><th scope="col" class="r">Usage</th><th scope="col"><span class="sr">Bar</span></th></tr></thead>
+    <tbody>
+<% for (const f of r.perFacility) { %>      <tr><td><%= f.name %></td><td class="num r"><%= f.confirmed %></td><td class="num r"><%= f.cancelled %></td><td class="num r"><%= f.cancelRate %>%</td><td class="num r"><%= f.capacity %></td><td class="num r"><%= f.usage %>%</td><td class="barcell"><span class="bar <%= view.barClass(f.usage) %>"></span></td></tr>
+<% } %>    </tbody>
+    <tfoot><tr><th scope="row">Total</th><td class="num r"><%= r.totals.confirmed %></td><td class="num r"><%= r.totals.cancelled %></td><td class="num r"><%= r.totals.cancelRate %>%</td><td class="num r"><%= r.totals.capacity %></td><td class="num r"><%= r.totals.usage %>%</td><td></td></tr></tfoot>
+  </table>
+  <p class="small muted">Capacity = slots per day × days in month − closed slots. Usage = booked ÷ capacity.</p>
+</section>
+<div class="cols">
+<section class="block">
+  <h2>By role</h2>
+  <table class="tbl">
+    <thead><tr><th scope="col">Role</th><th scope="col" class="r">Booked</th></tr></thead>
+    <tbody>
+<% for (const x of r.perRole) { %>      <tr><td><%= view.ROLE_LABEL[x.role] %></td><td class="num r"><%= x.confirmed %></td></tr>
+<% } %>    </tbody>
+  </table>
+</section>
+<section class="block">
+  <h2>Peak hours</h2>
+  <table class="tbl">
+    <thead><tr><th scope="col">Time</th><th scope="col" class="r">Booked</th><th scope="col"><span class="sr">Bar</span></th></tr></thead>
+    <tbody>
+<% for (const p of r.peak) { %>      <tr><td class="num"><%= p.label %></td><td class="num r"><%= p.confirmed %></td><td class="barcell"><span class="bar <%= view.barClass(r.peakMax ? p.confirmed / r.peakMax * 100 : 0) %>"></span></td></tr>
+<% } %>    </tbody>
+  </table>
+</section>
+</div>
+<section class="block">
+  <h2>Per day</h2>
+  <table class="tbl">
+    <thead><tr><th scope="col">Date</th><% for (const f of r.facilities) { %><th scope="col" class="r"><%= f.name %></th><% } %><th scope="col" class="r">Total</th></tr></thead>
+    <tbody>
+<% for (const d of r.perDay) { %>      <tr<% if (!d.total) { %> class="row-off"<% } %>><th scope="row" class="num"><a href="/admin/reports/daily?date=<%= d.date %>"><%= d.date %></a> <span class="muted"><%= d.weekday %></span></th><% for (const n of d.cells) { %><td class="num r"><%= n || '' %></td><% } %><td class="num r"><%= d.total %></td></tr>
+<% } %>    </tbody>
+  </table>
+</section>

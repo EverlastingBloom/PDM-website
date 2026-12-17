@@ -1,0 +1,27 @@
+<div class="head">
+  <h1>Facilities</h1>
+  <p class="sub">Facilities are never deleted. Set one to maintenance to stop new bookings.</p>
+</div>
+<%- include('../partials/msg') %>
+<table class="tbl">
+  <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col"><span class="sr">Action</span></th></tr></thead>
+  <tbody>
+<% for (const f of list) { %>    <tr>
+      <td class="id"><%= f.facility_id %></td>
+      <td><%= f.name %></td>
+      <td><%= f.status === 'ACTIVE' ? 'Active' : 'Maintenance' %></td>
+      <td class="act"><a href="/admin/facilities/<%= f.facility_id %>">Edit</a></td>
+    </tr>
+<% } %>  </tbody>
+</table>
+<section class="block">
+  <h2>Add facility</h2>
+  <form method="post" action="/admin/facilities" class="row">
+    <%- include('../partials/csrf') %>
+    <label for="facility_id">Code</label>
+    <input id="facility_id" name="facility_id" value="<%= input.facility_id || '' %>" required pattern="[A-Za-z]{2,5}" maxlength="5" size="6" title="2–5 letters">
+    <label for="name">Name</label>
+    <input id="name" name="name" value="<%= input.name || '' %>" required maxlength="60">
+    <button class="btn" type="submit">Add</button>
+  </form>
+</section>
