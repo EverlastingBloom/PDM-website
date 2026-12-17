@@ -1,211 +1,146 @@
 'use strict';
+// Booking rules (FR-03..FR-09, FR-15, rules 1–5) and the WIB time boundaries (NFR-13).
 const test = require('node:test');
 const assert = require('node:assert');
-const h = require('./helpers');
-const time = require('../src/lib/time');
-const { getDb } = require('../src/db');
-const booking = require('../src/services/booking.service');
-const schedule = require('../src/services/schedule.service');
-const facilities = require('../src/services/facility.service');
-const availability = require('../src/services/availability.service');
+const { freshDb, closeTemplate } = require('./db');
 
 const DAY = '2026-03-02';
-const code = (fn) => { try { fn(); return 'OK'; } catch (e) { return e.code; } };
-const book = (actorId, input) => booking.create(h.actor(actorId), { date: DAY, ...input });
+let t;
+test.beforeEach(async () => { t = await freshDb(); await t.freeze(`${DAY} 05:00`); });
+test.afterEach(async () => { await t.close(); });
+test.after(closeTemplate);
 
-test.beforeEach(() => { h.freshDb(); h.freeze('2026-03-02 05:00'); });
-test.afterEach(() => time.resetClock());
+const book = (who, fac, hour, extra = {}) => t.call(who, 'book_slot', { p_facility: fac, p_date: DAY, p_hour: hour, ...extra });
+const bookCode = (who, fac, hour, extra = {}) => t.code(who, 'book_slot', { p_facility: fac, p_date: DAY, p_hour: hour, ...extra });
+const cell = (g, fac, hour) => g.cells.find((c) => c.f === fac && c.h === hour);
 
-test('happy path returns a confirmed booking with an ID (FR-09)', () => {
-  const b = book(h.S1, { facilityId: 'BSK', hour: 6 });
+test('happy path: booking ID, details, grid shows it (FR-09)', async () => {
+  const b = await book('S1', 'BSK', 6);
   assert.match(b.booking_id, /^BK-260302-[0-9A-HJKMNP-TV-Z]{4}$/);
   assert.strictEqual(b.status, 'CONFIRMED');
-  assert.strictEqual(b.user_id, h.S1);
-  assert.strictEqual(b.start_hour, 6);
-  const cell = availability.grid(DAY, h.actor(h.S2)).rows[0].cells[0];
-  assert.strictEqual(cell.state, 'BOOKED');
-  assert.ok(!cell.userName, 'other students do not see who booked');
-  const mine = availability.grid(DAY, h.actor(h.S1)).rows[0].cells[0];
-  assert.ok(mine.yours);
+  assert.strictEqual(b.user_id, '2702000001');
+  assert.strictEqual(b.facility_name, 'Basketball Court');
+  assert.strictEqual(b.cancellable, true);
+  const other = await t.call('S2', 'availability', { p_date: DAY });
+  assert.strictEqual(cell(other, 'BSK', 6).state, 'BOOKED');
+  assert.strictEqual(cell(other, 'BSK', 6).user_name, undefined, 'students do not see who booked');
+  assert.strictEqual(cell(other, 'BSK', 6).booking_id, undefined);
+  const mine = await t.call('S1', 'availability', { p_date: DAY });
+  assert.strictEqual(cell(mine, 'BSK', 6).yours, true);
+  const staff = await t.call('MANAGER', 'availability', { p_date: DAY });
+  assert.strictEqual(cell(staff, 'BSK', 6).user_name, 'Andi Pratama');
+  assert.strictEqual(other.cells.length, 52);
 });
 
-test('rule 3: facility slot already taken', () => {
-  book(h.S1, { facilityId: 'BSK', hour: 9 });
-  assert.strictEqual(code(() => book(h.S2, { facilityId: 'BSK', hour: 9 })), 'SLOT_TAKEN');
+test('rule 3: facility slot already taken', async () => {
+  await book('S1', 'BSK', 9);
+  assert.strictEqual(await bookCode('S2', 'BSK', 9), 'SLOT_TAKEN');
 });
 
-test('rule 5: same user, different facility, same slot', () => {
-  book(h.S1, { facilityId: 'BSK', hour: 9 });
-  assert.throws(() => book(h.S1, { facilityId: 'FTS', hour: 9 }), (e) => e.code === 'USER_CONFLICT' && /Basketball Court/.test(e.message));
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'FTS', hour: 10 })), 'OK');
+test('rule 5: same user, different facility, same slot', async () => {
+  await book('S1', 'BSK', 9);
+  await assert.rejects(book('S1', 'FTS', 9), (e) => e.hint === 'USER_CONFLICT' && /You already have.*Basketball Court/.test(e.message));
+  assert.strictEqual(await bookCode('S1', 'FTS', 10), 'OK');
 });
 
-test('rules 1–2: hours outside 06:00–18:00 or not whole hours', () => {
-  for (const hour of [5, 19, 6.5, '6.5', '', 'x', -1, '07:00']) {
-    assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour })), 'OUTSIDE_HOURS', `hour=${hour}`);
-  }
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: '18' })), 'OK');
+test('rules 1–2: only whole hours from 06:00 to 18:00', async () => {
+  for (const h of [5, 19, -1, null]) assert.strictEqual(await bookCode('S1', 'BSK', h), 'OUTSIDE_HOURS', `hour ${h}`);
+  await assert.rejects(book('S1', 'BSK', 6.5), /integer/); // not a whole hour: refused by the column type
+  assert.strictEqual(await bookCode('S1', 'BSK', 18), 'OK');
 });
 
-test('dates: past, invalid and beyond horizon', () => {
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: 9, date: '2026-03-01' })), 'DATE_INVALID');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: 9, date: '2026-02-30' })), 'DATE_INVALID');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: 9, date: time.addDays(DAY, 31) })), 'DATE_INVALID');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: 9, date: time.addDays(DAY, 30) })), 'OK');
+test('dates: past, beyond the 30-day horizon', async () => {
+  assert.strictEqual(await t.code('S1', 'book_slot', { p_facility: 'BSK', p_date: '2026-03-01', p_hour: 9 }), 'DATE_INVALID');
+  assert.strictEqual(await t.code('S1', 'book_slot', { p_facility: 'BSK', p_date: '2026-04-02', p_hour: 9 }), 'DATE_INVALID');
+  assert.strictEqual(await t.code('S1', 'book_slot', { p_facility: 'BSK', p_date: '2026-04-01', p_hour: 9 }), 'OK');
+  assert.strictEqual(await t.code('S1', 'availability', { p_date: '2026-04-02' }), 'DATE_INVALID');
+  assert.strictEqual(await t.code('MANAGER', 'availability', { p_date: '2026-01-01' }), 'OK');
 });
 
-test('facility in maintenance or unknown', () => {
-  facilities.setStatus('VLY', 'MAINTENANCE');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'VLY', hour: 9 })), 'FACILITY_UNAVAILABLE');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'NOPE', hour: 9 })), 'FACILITY_UNAVAILABLE');
-  assert.strictEqual(availability.grid(DAY).rows[3].cells[2].state, 'MAINTENANCE');
+test('facility in maintenance or unknown', async () => {
+  await t.call('ADMIN', 'set_facility_status', { p_id: 'VLY', p_status: 'MAINTENANCE' });
+  assert.strictEqual(await bookCode('S1', 'VLY', 9), 'FACILITY_UNAVAILABLE');
+  assert.strictEqual(await bookCode('S1', 'NOPE', 9), 'FACILITY_UNAVAILABLE');
+  const g = await t.call('S1', 'availability', { p_date: DAY });
+  assert.strictEqual(cell(g, 'VLY', 9).state, 'MAINTENANCE');
 });
 
-test('blocked slot and whole-day closure', () => {
-  const admin = h.actor(h.ADMIN);
-  schedule.addBlock(admin, { facility_id: 'BDM', block_date: DAY, start_hour: 8, reason: 'Floor cleaning' });
-  schedule.addBlock(admin, { facility_id: '', block_date: time.addDays(DAY, 1), start_hour: '', reason: 'Campus event' });
-  assert.throws(() => book(h.S1, { facilityId: 'BDM', hour: 8 }), (e) => e.code === 'SLOT_CLOSED' && /Floor cleaning/.test(e.message));
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BDM', hour: 9 })), 'OK');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'FTS', hour: 12, date: time.addDays(DAY, 1) })), 'SLOT_CLOSED');
+test('closures: one hour on one court, whole day on all courts', async () => {
+  await t.call('ADMIN', 'add_block', { p_date: DAY, p_facility: 'BDM', p_hour: 8, p_reason: 'Floor cleaning' });
+  await t.call('ADMIN', 'add_block', { p_date: '2026-03-03', p_facility: '', p_hour: null, p_reason: 'Campus event' });
+  await assert.rejects(book('S1', 'BDM', 8), (e) => e.hint === 'SLOT_CLOSED' && /Floor cleaning/.test(e.message));
+  assert.strictEqual(await bookCode('S1', 'BDM', 9), 'OK');
+  assert.strictEqual(await t.code('S1', 'book_slot', { p_facility: 'FTS', p_date: '2026-03-03', p_hour: 12 }), 'SLOT_CLOSED');
+  const g = await t.call('S1', 'availability', { p_date: DAY });
+  assert.deepStrictEqual([cell(g, 'BDM', 8).state, cell(g, 'BDM', 8).reason], ['CLOSED', 'Floor cleaning']);
 });
 
-test('rule 4: manager, admin and inactive users cannot hold bookings', () => {
-  assert.strictEqual(code(() => book(h.MANAGER, { facilityId: 'BSK', hour: 9 })), 'FORBIDDEN');
-  assert.strictEqual(code(() => book(h.ADMIN, { facilityId: 'BSK', hour: 9, userId: h.ADMIN })), 'USER_INVALID');
-  assert.strictEqual(code(() => book(h.ADMIN, { facilityId: 'BSK', hour: 9, userId: h.MANAGER })), 'USER_INVALID');
-  assert.strictEqual(code(() => book(h.ADMIN, { facilityId: 'BSK', hour: 9, userId: h.INACTIVE })), 'USER_INVALID');
-  assert.strictEqual(code(() => book(h.ADMIN, { facilityId: 'BSK', hour: 9, userId: 'ghost' })), 'USER_INVALID');
-  assert.strictEqual(code(() => book(h.S1, { facilityId: 'BSK', hour: 9, userId: h.S2 })), 'FORBIDDEN');
+test('rule 4: manager, admin and inactive users cannot hold bookings', async () => {
+  assert.strictEqual(await bookCode('MANAGER', 'BSK', 9), 'FORBIDDEN');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 9, { p_user: 'A0001' }), 'USER_INVALID');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 9, { p_user: 'M0001' }), 'USER_INVALID');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 9, { p_user: '2702000099' }), 'USER_INVALID');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 9, { p_user: 'ghost' }), 'USER_INVALID');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 9), 'USER_INVALID');
+  assert.strictEqual(await bookCode('S1', 'BSK', 9, { p_user: '2702000002' }), 'FORBIDDEN');
+  assert.strictEqual(await bookCode('INACTIVE', 'BSK', 9), 'INACTIVE');
 });
 
-test('admin booking on behalf of a user obeys rules 3 and 5', () => {
-  const b = book(h.ADMIN, { facilityId: 'BSK', hour: 10, userId: h.LECT });
-  assert.strictEqual(b.user_id, h.LECT);
-  assert.strictEqual(b.created_by, h.ADMIN);
-  assert.strictEqual(code(() => book(h.ADMIN, { facilityId: 'BSK', hour: 10, userId: h.STAFF })), 'SLOT_TAKEN');
-  assert.throws(() => book(h.ADMIN, { facilityId: 'FTS', hour: 10, userId: h.LECT }), (e) => e.code === 'USER_CONFLICT' && /Budi Santoso already has/.test(e.message));
+test('admin books on behalf of a user; rules 3 and 5 still apply', async () => {
+  const b = await book('ADMIN', 'BSK', 10, { p_user: 'D6123' });
+  assert.strictEqual(b.user_id, 'D6123');
+  assert.strictEqual(b.created_by_name, 'Your Name');
+  assert.strictEqual(await bookCode('ADMIN', 'BSK', 10, { p_user: 'S1001' }), 'SLOT_TAKEN');
+  await assert.rejects(book('ADMIN', 'FTS', 10, { p_user: 'D6123' }),
+    (e) => e.hint === 'USER_CONFLICT' && /Budi Santoso already has/.test(e.message));
 });
 
-test('admin move is atomic: fails without touching the original', () => {
-  const a = book(h.S1, { facilityId: 'BSK', hour: 9 });
-  book(h.S2, { facilityId: 'FTS', hour: 9 });
-  const admin = h.actor(h.ADMIN);
-  assert.strictEqual(code(() => booking.move(admin, a.booking_id, { facilityId: 'FTS' })), 'SLOT_TAKEN');
-  assert.strictEqual(booking.getBooking(a.booking_id).status, 'CONFIRMED');
-  const moved = booking.move(admin, a.booking_id, { facilityId: 'BSK', hour: 11 });
-  const old = booking.getBooking(a.booking_id);
-  assert.strictEqual(old.status, 'CANCELLED');
-  assert.strictEqual(old.cancel_reason, `Moved to ${moved.booking_id}`);
-  assert.strictEqual(moved.start_hour, 11);
-  assert.strictEqual(moved.user_id, h.S1);
+test('confirm page check: same rules, nothing saved', async () => {
+  const ok = await t.call('S1', 'check_slot', { p_facility: 'FTS', p_date: DAY, p_hour: 7 });
+  assert.strictEqual(ok.facility_name, 'Futsal Court');
+  await book('S2', 'FTS', 7);
+  assert.strictEqual(await t.code('S1', 'check_slot', { p_facility: 'FTS', p_date: DAY, p_hour: 7 }), 'SLOT_TAKEN');
+  assert.strictEqual(await t.code('ADMIN', 'check_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 7 }), 'OK');
+  assert.strictEqual(await t.code('MANAGER', 'check_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 7 }), 'FORBIDDEN');
+  const n = (await t.db.query(`select count(*)::int n from bookings`)).rows[0].n;
+  assert.strictEqual(n, 1);
 });
 
-test('database indexes enforce rules 3 and 5 even if the service is bypassed', () => {
-  const db = getDb();
-  const ins = db.prepare(`INSERT INTO bookings (booking_id, user_id, facility_id, booking_date, start_hour, created_by)
-    VALUES (?, ?, ?, ?, ?, ?)`);
-  ins.run('BK-X-1', h.S1, 'BSK', DAY, 9, h.S1);
-  assert.throws(() => ins.run('BK-X-2', h.S2, 'BSK', DAY, 9, h.S2), /UNIQUE/);
-  assert.throws(() => ins.run('BK-X-3', h.S1, 'FTS', DAY, 9, h.S1), /UNIQUE/);
-  db.prepare(`UPDATE bookings SET status = 'CANCELLED' WHERE booking_id = 'BK-X-1'`).run();
-  ins.run('BK-X-4', h.S2, 'BSK', DAY, 9, h.S2);
+test('database indexes enforce rules 3 and 5 even if the checks were skipped', async () => {
+  const ins = (id, who, fac) => t.db.query(`insert into bookings (booking_id, user_id, facility_id, booking_date, start_hour, created_by)
+    values ($1, $2, $3, $4, 9, $2)`, [id, t.ids[who], fac, DAY]);
+  await ins('BK-X-1', 'S1', 'BSK');
+  await assert.rejects(ins('BK-X-2', 'S2', 'BSK'), /ux_facility_slot/);
+  await assert.rejects(ins('BK-X-3', 'S1', 'FTS'), /ux_user_slot/);
+  await t.db.query(`update bookings set status = 'CANCELLED' where booking_id = 'BK-X-1'`);
+  await ins('BK-X-4', 'S2', 'BSK');
 });
 
-// ---- Access control over HTTP (NFR-01) ----
-test('access control is enforced on every route', async () => {
-  const srv = await h.startServer();
-  try {
-    const student = h.sessionFor(h.S1);
-    const manager = h.sessionFor(h.MANAGER);
-    const admin = h.sessionFor(h.ADMIN);
-    const adminGets = ['/admin', '/admin/facilities', '/admin/facilities/BSK', '/admin/schedule', '/admin/bookings',
-      '/admin/bookings/new', '/admin/users', '/admin/users/new', `/admin/users/${h.S2}`,
-      '/admin/reports/daily', '/admin/reports/monthly'];
-    for (const p of adminGets) {
-      assert.strictEqual((await h.get(srv.base, p, student)).status, 403, `student GET ${p}`);
-      assert.strictEqual((await h.get(srv.base, p)).status, 302, `anonymous GET ${p}`);
-      assert.strictEqual((await h.get(srv.base, p, admin)).status, 200, `admin GET ${p}`);
-    }
-    const adminPosts = [['/admin/facilities', { facility_id: 'TNS', name: 'Tennis' }], ['/admin/schedule', { open_hour: 0, close_hour: 24 }],
-      ['/admin/users/new', { user_id: 'X1234', name: 'X', role: 'ADMIN', password: 'password1' }],
-      [`/admin/users/${h.S2}`, { action: 'status', status: 'INACTIVE' }], ['/admin/bookings/bulk-cancel', { ids: 'x', reason: 'x' }]];
-    for (const [p, body] of adminPosts) {
-      assert.strictEqual((await h.post(srv.base, p, student, body)).status, 403, `student POST ${p}`);
-      assert.strictEqual((await h.post(srv.base, p, manager, body)).status, 403, `manager POST ${p}`);
-    }
-    for (const p of ['/admin', '/admin/facilities', '/admin/schedule', '/admin/bookings', '/admin/users']) {
-      assert.strictEqual((await h.get(srv.base, p, manager)).status, 403, `manager GET ${p}`);
-    }
-    assert.strictEqual((await h.get(srv.base, '/admin/reports/daily', manager)).status, 200);
-    assert.strictEqual((await h.get(srv.base, '/admin/reports/monthly?format=csv', manager)).status, 200);
-    assert.strictEqual((await h.get(srv.base, '/book?facility=BSK&date=2026-03-02&hour=9', manager)).status, 403);
-    assert.strictEqual((await h.post(srv.base, '/book', manager, { facility: 'BSK', date: DAY, hour: 9 })).status, 403);
+// Boundary table, PREPARATION.md §8
+const table = [
+  ['05:59', 'OK', 'OK', 'OK'],
+  ['06:00', 'SLOT_PASSED', 'OK', 'OK'],
+  ['17:59', 'SLOT_PASSED', 'OK', 'OK'],
+  ['18:00', 'SLOT_PASSED', 'SLOT_PASSED', 'STARTED'],
+  ['18:59', 'SLOT_PASSED', 'SLOT_PASSED', 'STARTED'],
+  ['19:00', 'SLOT_PASSED', 'SLOT_PASSED', 'STARTED'],
+];
+for (const [at, book6, book18, cancel18] of table) {
+  test(`time boundary at ${at} WIB`, async () => {
+    const own = await book('S2', 'VLY', 18);
+    await t.freeze(`${DAY} ${at}`);
+    assert.strictEqual(await t.code('S1', 'check_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 6 }), book6, 'book 06:00');
+    assert.strictEqual(await t.code('S1', 'check_slot', { p_facility: 'BSK', p_date: DAY, p_hour: 18 }), book18, 'book 18:00');
+    assert.strictEqual(await t.code('S2', 'cancel_booking', { p_id: own.booking_id }), cancel18, 'cancel own 18:00');
+  });
+}
 
-    for (const p of ['/availability', '/bookings', '/api/availability']) {
-      const r = await h.get(srv.base, p);
-      assert.ok([302, 401].includes(r.status), `anonymous ${p}`);
-    }
-    const r = await h.get(srv.base, '/availability');
-    assert.strictEqual(r.headers.get('location'), '/login');
-
-    // CSRF
-    const noCsrf = await fetch(`${srv.base}/book`, { method: 'POST', redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: student.cookie },
-      body: h.form({ facility: 'BSK', date: DAY, hour: 9 }) });
-    assert.strictEqual(noCsrf.status, 403);
-    const badCsrf = await h.post(srv.base, '/book', { ...student, csrf: 'f'.repeat(64) }, { facility: 'BSK', date: DAY, hour: 9 });
-    assert.strictEqual(badCsrf.status, 403);
-    const anonLogin = await fetch(`${srv.base}/login`, { method: 'POST', redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: h.form({ user_id: h.S1, password: 'student123' }) });
-    assert.strictEqual(anonLogin.status, 403);
-    assert.strictEqual(getDb().prepare('SELECT COUNT(*) n FROM bookings').get().n, 0);
-
-    // a student cannot view or cancel another student's booking
-    const b = book(h.S2, { facilityId: 'BSK', hour: 9 });
-    assert.strictEqual((await h.get(srv.base, `/bookings/${b.booking_id}`, student)).status, 403);
-    assert.strictEqual((await h.post(srv.base, `/bookings/${b.booking_id}/cancel`, student, {})).status, 403);
-    assert.strictEqual(booking.getBooking(b.booking_id).status, 'CONFIRMED');
-
-    // the happy path over HTTP
-    const ok = await h.post(srv.base, '/book', student, { facility: 'FTS', date: DAY, hour: 9 });
-    assert.strictEqual(ok.status, 302);
-    assert.match(ok.headers.get('location'), /^\/bookings\/BK-260302-/);
-
-    // security headers
-    const page = await h.get(srv.base, '/login');
-    assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
-    assert.strictEqual(page.headers.get('x-frame-options'), 'DENY');
-    assert.strictEqual(page.headers.get('x-content-type-options'), 'nosniff');
-  } finally {
-    await srv.close();
-  }
-});
-
-test('full login flow over HTTP sets an HttpOnly cookie', async () => {
-  const srv = await h.startServer();
-  try {
-    const page = await h.get(srv.base, '/login');
-    const pre = page.headers.get('set-cookie').match(/pre=([0-9a-f]+)/)[1];
-    const csrf = (await page.text()).match(/name="_csrf" value="([0-9a-f]+)"/)[1];
-    const res = await fetch(`${srv.base}/login`, { method: 'POST', redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `pre=${pre}` },
-      body: h.form({ _csrf: csrf, user_id: h.S1, password: 'student123' }) });
-    assert.strictEqual(res.status, 302);
-    assert.strictEqual(res.headers.get('location'), '/availability');
-    const cookie = res.headers.get('set-cookie');
-    assert.match(cookie, /sid=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax/);
-    const sid = cookie.match(/sid=([0-9a-f]{64})/)[0];
-    const avail = await h.get(srv.base, '/availability?date=2026-03-02', { cookie: sid });
-    assert.strictEqual(avail.status, 200);
-    const html = await avail.text();
-    assert.match(html, /href="\/book\?facility=BSK&amp;date=2026-03-02&amp;hour=6"/);
-    const bad = await fetch(`${srv.base}/login`, { method: 'POST', redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `pre=${pre}` },
-      body: h.form({ _csrf: csrf, user_id: h.S2, password: 'nope' }) });
-    assert.strictEqual(bad.status, 401);
-    assert.match(await bad.text(), /Invalid User ID or Password\. Attempts left: 2/);
-  } finally {
-    await srv.close();
-  }
+test('"today" follows WIB, not the database time zone', async () => {
+  await t.db.exec(`set timezone = 'America/New_York'`);
+  await t.freeze('2026-03-02 00:30'); // 17:30 the day before in UTC
+  assert.strictEqual((await t.call('S1', 'whoami')).today, '2026-03-02');
+  await t.freeze('2026-03-01 23:59');
+  assert.strictEqual((await t.call('S1', 'whoami')).today, '2026-03-01');
+  const s = (await t.db.query(`select slot_start('2026-03-02', 6) = '2026-03-01 23:00:00+00'::timestamptz as ok`)).rows[0].ok;
+  assert.strictEqual(s, true);
 });

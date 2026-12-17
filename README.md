@@ -1,44 +1,42 @@
 # BINUS @Malang Sports Facility Booking System
 
-Web app for booking the four campus courts (basketball, futsal, volleyball, badminton) in 1-hour slots, 06:00–19:00 WIB.
+Book the four campus courts (basketball, futsal, volleyball, badminton) in 1-hour slots, 06:00–19:00 WIB.
 Built from the IPO chart, pseudocode, FR-01..FR-17 and NFR-01..NFR-13 in `BINUS_Sports_Facility_Booking_System_part_4.docx`.
-Design decisions and the full specification are in [PREPARATION.md](PREPARATION.md). The diagrams are in [docs/](docs/).
+The UML diagrams are in [diagrams/](diagrams/), and the original specification is in [PREPARATION.md](PREPARATION.md).
 
-## Stack
+**How it runs:** the site is a static page on **GitHub Pages** (`docs/`). The data and every rule live in a
+**Supabase** database (`docs/supabase/schema.sql`). The page cannot read or write the tables directly. It can only
+call the database functions, and those check who is asking and enforce the rules. Nothing can be bypassed from the browser.
 
-Node.js (≥ 18.16) · Express 4 · EJS (server-rendered) · SQLite via `better-sqlite3`. Three runtime dependencies, no build step.
+## Set up once
 
-## Run locally
+1. **Supabase:** create a free project at supabase.com.
+2. In `docs/supabase/schema.sql`, put **your** email, staff ID and name on the last line (marked *ADMIN*).
+   In Supabase, open **SQL Editor → New query**, paste the whole file, then click **Run**.
+3. Supabase → **Authentication → URL Configuration**: set *Site URL* to
+   `https://everlastingbloom.github.io/PDM-website/` and add the same address under *Redirect URLs*.
+4. Supabase → **Authentication → Sign In / Providers → Email**: keep *Allow new users to sign up* and *Confirm email*
+   **on**. The database itself refuses any email that was not invited. Set the minimum password length to 8.
+5. Supabase → **Project Settings → API**: copy the *Project URL* and the *publishable* (anon) key into
+   `docs/config.js`, then commit and push. Both values are public by design. **Never** put the *secret / service_role* key in this repository.
+6. GitHub → this repository → **Settings → Pages**: choose *Deploy from a branch*, branch `main`, folder `/docs`,
+   then click **Save**. After a minute the site is live at the address from step 3.
+7. Open the site and choose **First time here? Create your password**. Use your admin email, confirm it from the email
+   you receive, then log in. Go to **Users → Invite user** to add students, lecturers, staff and the facility manager,
+   then send them the link.
+
+Supabase's free plan pauses a project after a week with no activity. Open the Supabase dashboard to resume it.
+
+## Try it locally (no Supabase needed)
 
 ```sh
 npm install
-npm run seed      # creates data/app.db with sample data (wipes an existing one)
-npm run dev       # http://localhost:3000, restarts on file changes
+npm run demo        # http://localhost:5173
 ```
 
-`npm start` runs without file watching. Settings come from environment variables (see `.env.example`):
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `PORT` | `3000` | HTTP port |
-| `DB_PATH` | `data/app.db` | SQLite file |
-| `NODE_ENV` | `development` | `production` hides stack traces and marks cookies `Secure` |
-| `SESSION_SECRET` | dev value | Signs the pre-login CSRF token. Set a long random value in production |
-| `TZ_OFFSET` | `420` | Minutes from UTC for "now" (WIB = 420). Server time zone is ignored |
-
-## Seed accounts (development only)
-
-| User ID | Role | Password |
-|---|---|---|
-| `A0001` | Administrator | `admin123` |
-| `M0001` | Facility manager | `manager123` |
-| `2702000001` | Student | `student123` |
-| `2702000002` | Student | `student123` |
-| `D6123` | Lecturer | `lecturer123` |
-| `S1001` | Staff | `staff123` |
-| `2702000099` | Student, inactive | `student123` |
-
-These passwords are in `src/db/seed.js`. Change or remove them before any real deployment.
+`dev/server.js` serves `docs/` and stands in for Supabase: it handles log-in and runs the real `schema.sql` in
+PGlite (Postgres compiled to WebAssembly). It loads sample bookings for the current month. The demo log-ins are
+printed in the terminal; they exist only in this local demo. Data is in memory and resets when you stop it.
 
 ## Tests
 
@@ -46,50 +44,41 @@ These passwords are in `src/db/seed.js`. Change or remove them before any real d
 npm test
 ```
 
-Uses the built-in `node:test` runner with an in-memory database and a frozen clock. Covers the time boundaries in WIB (independent of server time zone), login lockout, every booking and cancellation rule, admin moves, report figures, role and CSRF checks on all routes, and a 100-request race for one slot (exactly one booking wins).
+40 tests run `schema.sql` in PGlite and call the functions as different users, the way the site does. They cover
+WIB time boundaries (06:00 / 18:00 / 19:00, independent of the server time zone), every booking and cancellation
+rule, admin moves and bulk cancels, facility, schedule and user management, exact report figures, and the
+security: no direct table access, signed-out visitors can call nothing, and every admin function refuses other roles.
 
-## Where the rules live
+## Where the rules live (all in `docs/supabase/schema.sql`)
 
-| Rule | Enforced in |
+| Rule | Enforced by |
 |---|---|
-| 1–2. 06:00–19:00, whole-hour slots | `booking.service.validateSlot` (hours read from `operating_schedule`) |
-| 3. One booking per facility slot | `booking.service.assertFacilityFree` **and** unique index `ux_facility_slot` |
-| 4. Only registered students, lecturers, staff | `booking.service.validateUser`; no self-registration |
-| 5. One booking per user per slot | `booking.service.assertUserFree` **and** unique index `ux_user_slot` |
-| 6. No cancel after the slot starts | `booking.service.cancel` via `time.isCancellable` |
-| 7. Cancelled slot becomes free | Availability is derived from confirmed bookings only |
-| 8–9. Daily and monthly reports | `report.service` (HTML, print stylesheet, CSV) |
+| 1–2. 06:00–19:00, whole-hour slots | `_validate_slot` (hours from `operating_schedule`, editable by the admin) |
+| 3. One booking per facility slot | `_assert_facility_free` **and** unique index `ux_facility_slot` |
+| 4. Only registered students, lecturers, staff | invite-only sign-up trigger, `_holder` |
+| 5. One booking per user per slot | `_assert_user_free` **and** unique index `ux_user_slot` |
+| 6. No cancelling after the slot starts | `_cancel` (applies to the admin too) |
+| 7. A cancelled slot becomes free | availability is computed from confirmed bookings only |
+| 8–9. Daily and monthly reports | `daily_report`, `monthly_report` (page adds print and CSV) |
 
-Every route also checks the role (`requireRole`), and services re-check it.
+If two people book the same slot at the same moment, the unique indexes let exactly one succeed. The other gets
+"Sorry, this facility is already booked at that time".
 
-## Project layout
+## Differences from the docx
+
+- **Log in with email**, not NIM/NIP. Supabase accounts are email-based. The NIM/NIP is still stored and shown everywhere.
+- **No 3-wrong-passwords account lock.** Supabase Auth limits sign-in attempts per IP address instead
+  (Authentication → Rate Limits). A per-account lock needs a Supabase auth hook, which isn't on every plan.
+- **The admin does not set passwords.** The admin invites a person, and they create their own password. Forgotten
+  passwords use "Forgot password?" (an email link).
+
+## Layout
 
 ```
-src/
-  server.js           app bootstrap and middleware order
-  config.js           constants
-  db/                 schema.sql, connection, seed
-  lib/                time (WIB), password (scrypt), session, ids, view helpers
-  services/           all business rules
-  middleware/         requireAuth, requireRole, csrf
-  routes/             auth, user, admin, api
-  views/              EJS templates
-public/               app.css, app.js (progressive enhancement only)
-test/                 node:test suites
-docs/                 use case, class and activity diagrams
+docs/                 the website (GitHub Pages serves this folder)
+  index.html  app.js  style.css  config.js
+  supabase/schema.sql the whole database: tables, rules, permissions
+dev/server.js         local demo without Supabase
+test/                 database tests (PGlite)
+diagrams/             use case, class and activity diagrams
 ```
-
-## Deployment
-
-GitHub Pages cannot run this: it needs Node and a writable database. Options:
-
-- **Render, Railway or Fly.io**: a Node service with a persistent disk mounted at `data/`. Set `NODE_ENV=production` and `SESSION_SECRET`. HTTPS is provided by the host.
-- **Campus VM**: `npm ci --omit=dev`, run with pm2 or systemd behind nginx (nginx handles TLS).
-
-Back up daily (NFR-05), keeping 14 days:
-
-```sh
-sqlite3 data/app.db ".backup data/backup-$(date +%F).db"
-```
-
-To restore: stop the app, replace `data/app.db` with a backup, start the app.

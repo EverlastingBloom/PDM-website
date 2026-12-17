@@ -1,5 +1,10 @@
 # BINUS @Malang Sports Facility Booking System: Pre-Execution Preparation
 
+> **Update (2026-12-17): stack changed.** The system now runs as a static site on GitHub Pages with Supabase
+> (Postgres) as the database; every rule below is enforced in `docs/supabase/schema.sql` instead of an Express
+> server. Sections 3, 4, 10, 12 and 15 describe the original Express plan and are kept for reference. The rules,
+> data model, time handling, reports and UI specification still apply. See README.md for what changed.
+
 Source of truth: `BINUS_Sports_Facility_Booking_System_part_4.docx` (IPO chart, pseudocode, FR-01..FR-17, NFR-01..NFR-13, use case / class / activity diagrams) + the 9 business rules.
 Target repo: `https://github.com/EverlastingBloom/PDM-website.git` (currently empty, branch `main` to be created).
 
